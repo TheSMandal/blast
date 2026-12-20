@@ -1,6 +1,6 @@
 # OTT BLAST
 
-CloudStream / Zayn Play provider with separate OTT sections:
+CloudStream / Zayn Play providers, one per OTT section:
 
 - Trending
 - Latest Release (Movies and Series)
@@ -12,8 +12,9 @@ CloudStream / Zayn Play provider with separate OTT sections:
 - MX Player (Movies and Series)
 - Kids (Movies and Series)
 
-Includes search, title details with cast and recommendations, seasons and
-episodes, multi-quality streams and subtitles where the source provides them.
+Each provider includes search, title details with cast and recommendations,
+seasons and episodes, multi-quality streams and subtitles where the source
+provides them.
 
 ## Add it to the app
 
@@ -25,12 +26,15 @@ https://raw.githubusercontent.com/TheSMandal/ott-blast/main/repo.json
 
 ## Build
 
-Pushing to `main` runs GitHub Actions, which builds the plugin with
-`./gradlew make makePluginsJson` and publishes `OTTBlast.cs3` plus
+Pushing to `main` runs GitHub Actions, which builds the plugins with
+`./gradlew make makePluginsJson` and publishes one `.cs3` per provider plus
 `plugins.json` to the `builds` branch.
 
 ## What's new
 
+- Split release: each OTT section is now its own provider (Trending, Latest
+  Release, Netflix, Prime Video, JioHotstar, SonyLIV, Crunchyroll, MX Player
+  and Kids), with the playback fix included.
 - v3: Playback fix. Primary streams now use the same signed proxy route as
   the source site's own player, and the Moonflix HLS server is included as
   an additional playback route.
