@@ -349,13 +349,14 @@ class OTTBlastProvider : MainAPI() {
 
     private fun EpisodeDto.toEpisode(id: String, seasonNumber: Int): Episode {
         val episodeNumber = episode ?: 1
+        val episodeRating = rating
         return newEpisode("tv:$id:$seasonNumber:$episodeNumber", initializer = {
             this.name = this@toEpisode.name
             this.season = seasonNumber
             this.episode = episodeNumber
             this.posterUrl = still
             this.description = overview
-            this.score = rating?.takeIf { it > 0 }?.let { Score.from10(it) }
+            this.score = episodeRating?.takeIf { it > 0 }?.let { Score.from10(it) }
             this.runTime = runtime?.times(60)
             addDate(airDate)
         }, fix = false)
