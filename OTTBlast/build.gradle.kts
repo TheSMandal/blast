@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Netflix, Prime Video, JioHotstar, SonyLIV, Crunchyroll, MX Player and Kids sections with movies and series in multiple languages."
