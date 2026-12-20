@@ -31,5 +31,8 @@ Pushing to `main` runs GitHub Actions, which builds the plugin with
 
 ## What's new
 
+- v3: Playback fix. Primary streams now use the same signed proxy route as
+  the source site's own player, and the Moonflix HLS server is included as
+  an additional playback route.
 - v1: First release with all OTT sections, search, details, episodes,
   multi-quality streams and subtitles.
