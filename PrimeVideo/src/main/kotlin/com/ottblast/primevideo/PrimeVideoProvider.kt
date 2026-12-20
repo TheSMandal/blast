@@ -355,9 +355,14 @@ class PrimeVideoProvider : MainAPI() {
     // PlayAPI (site server "Backup", playapi1.pages.dev -> playapi.cyou)
     // stream API, as used by its own player JS. Only CastleTV HLS streams
     // are emitted: playlist and segment bytes were proven reachable from a
-    // non-browser client. Other returned providers were not proven
-    // (HubCloud drive pages, DahmerMovies 403, StreamFlix closed), so they
+    // non-browser client with the exact headers the app player sends.
+    // Other returned providers were not proven (HubCloud drive pages,
+    // DahmerMovies 403, StreamFlix closed, Vidlink info pages), so they
     // are not emitted as fake servers.
+    // Main API first, worker API as fallback: live checks (2026-12-21)
+    // showed the worker response often omits CastleTV entirely (and
+    // returns no streams for tested series), while the main API returned
+    // CastleTV for both movie and series and answered faster.
     private suspend fun loadPlayApiLinks(
         type: String,
         id: String,
@@ -366,46 +371,52 @@ class PrimeVideoProvider : MainAPI() {
         callback: (ExtractorLink) -> Unit
     ): Boolean {
         val apiType = if (type == "tv") "series" else "movie"
-        val apiUrl = buildString {
-            append("https://tmdb-embed-api.stayawayx.workers.dev/api/streams/$apiType/$id")
+        val path = buildString {
+            append("/api/streams/$apiType/$id")
             if (type == "tv") append("?season=${season ?: "1"}&episode=${episode ?: "1"}")
         }
-        val response = try {
-            app.get(apiUrl, headers = headers).parsed<PlayApiResponse>()
-        } catch (e: Exception) {
-            return false
-        }
-        if (response.success != true) return false
         var found = false
         val seen = mutableSetOf<String>()
-        for (stream in response.streams.orEmpty()) {
-            if (stream.provider != "CastleTV") continue
-            val url = stream.url?.takeIf { it.contains(".m3u8") } ?: continue
-            if (!seen.add(url)) continue
-            val quality = Regex("""/(\d{3,4})/[^/]*\.m3u8""").find(url)
-                ?.groupValues?.get(1)?.toIntOrNull()
-                ?: stream.quality?.filter { it.isDigit() }?.toIntOrNull()
-                ?: Qualities.Unknown.value
-            val language = Regex("""\[(\w+)]""").find(stream.name.orEmpty())
-                ?.groupValues?.get(1)
-            val label = listOfNotNull(
-                "$name PlayAPI CastleTV",
-                language,
-                if (quality > 0) "${quality}p" else null
-            ).joinToString(" ")
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = label,
-                    url = url,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.quality = quality
-                    this.headers = headers
-                }
-            )
-            found = true
+        for (base in listOf(
+            "https://playapi.cyou",
+            "https://tmdb-embed-api.stayawayx.workers.dev"
+        )) {
+            if (found) break
+            val response = try {
+                app.get(base + path, headers = headers).parsed<PlayApiResponse>()
+            } catch (e: Exception) {
+                continue
+            }
+            if (response.success != true) continue
+            for (stream in response.streams.orEmpty()) {
+                if (stream.provider != "CastleTV") continue
+                val url = stream.url?.takeIf { it.contains(".m3u8") } ?: continue
+                if (!seen.add(url)) continue
+                val quality = Regex("""/(\d{3,4})/[^/]*\.m3u8""").find(url)
+                    ?.groupValues?.get(1)?.toIntOrNull()
+                    ?: stream.quality?.filter { it.isDigit() }?.toIntOrNull()
+                    ?: Qualities.Unknown.value
+                val language = Regex("""\[(\w+)]""").find(stream.name.orEmpty())
+                    ?.groupValues?.get(1)
+                val label = listOfNotNull(
+                    "$name PlayAPI CastleTV",
+                    language,
+                    if (quality > 0) "${quality}p" else null
+                ).joinToString(" ")
+                callback(
+                    newExtractorLink(
+                        source = name,
+                        name = label,
+                        url = url,
+                        type = ExtractorLinkType.M3U8
+                    ) {
+                        this.referer = "$mainUrl/"
+                        this.quality = quality
+                        this.headers = headers
+                    }
+                )
+                found = true
+            }
         }
         return found
     }
