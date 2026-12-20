@@ -196,6 +196,7 @@ class CrunchyrollProvider : MainAPI() {
         // playlist and segment bytes are proven reachable from a
         // non-browser client, unlike the primary CDN route below.
         found = loadMoonflixLinks(type, id, season, episode, callback) || found
+        found = loadPlayApiLinks(type, id, season, episode, callback) || found
 
         val watchUrl = buildString {
             append("$mainUrl/watch-tmdb/$id?type=$type")
@@ -264,7 +265,7 @@ class CrunchyrollProvider : MainAPI() {
                     url = proxied,
                     type = ExtractorLinkType.VIDEO
                 ) {
-                    this.referer = watchUrl
+                    this.referer = "$mainUrl/"
                     this.quality = quality
                     this.headers = headers
                 }
@@ -282,7 +283,7 @@ class CrunchyrollProvider : MainAPI() {
                         url = proxied,
                         type = ExtractorLinkType.VIDEO
                     ) {
-                        this.referer = watchUrl
+                        this.referer = "$mainUrl/"
                         this.quality = quality
                         this.headers = headers
                     }
@@ -298,7 +299,7 @@ class CrunchyrollProvider : MainAPI() {
                     url = m3u8,
                     type = ExtractorLinkType.M3U8
                 ) {
-                    this.referer = watchUrl
+                    this.referer = "$mainUrl/"
                     this.headers = headers
                 }
             )
@@ -312,7 +313,7 @@ class CrunchyrollProvider : MainAPI() {
                     url = dash,
                     type = ExtractorLinkType.DASH
                 ) {
-                    this.referer = watchUrl
+                    this.referer = "$mainUrl/"
                     this.headers = headers
                 }
             )
@@ -330,9 +331,11 @@ class CrunchyrollProvider : MainAPI() {
                     url = stream.url!!,
                     type = ExtractorLinkType.VIDEO
                 ) {
-                    this.referer = watchUrl
+                    this.referer = "$mainUrl/"
                     this.quality = quality
-                    this.headers = headers
+                    this.headers = mapOf(
+                        "User-Agent" to (headers["User-Agent"] ?: "")
+                    )
                 }
             )
             found = true
@@ -345,6 +348,64 @@ class CrunchyrollProvider : MainAPI() {
             subtitleCallback(
                 newSubtitleFile(caption.name ?: caption.lang ?: "Subtitle", absolute)
             )
+        }
+        return found
+    }
+
+    // PlayAPI (site server "Backup", playapi1.pages.dev -> playapi.cyou)
+    // stream API, as used by its own player JS. Only CastleTV HLS streams
+    // are emitted: playlist and segment bytes were proven reachable from a
+    // non-browser client. Other returned providers were not proven
+    // (HubCloud drive pages, DahmerMovies 403, StreamFlix closed), so they
+    // are not emitted as fake servers.
+    private suspend fun loadPlayApiLinks(
+        type: String,
+        id: String,
+        season: String?,
+        episode: String?,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val apiType = if (type == "tv") "series" else "movie"
+        val apiUrl = buildString {
+            append("https://tmdb-embed-api.stayawayx.workers.dev/api/streams/$apiType/$id")
+            if (type == "tv") append("?season=${season ?: "1"}&episode=${episode ?: "1"}")
+        }
+        val response = try {
+            app.get(apiUrl, headers = headers).parsed<PlayApiResponse>()
+        } catch (e: Exception) {
+            return false
+        }
+        if (response.success != true) return false
+        var found = false
+        val seen = mutableSetOf<String>()
+        for (stream in response.streams.orEmpty()) {
+            if (stream.provider != "CastleTV") continue
+            val url = stream.url?.takeIf { it.contains(".m3u8") } ?: continue
+            if (!seen.add(url)) continue
+            val quality = Regex("""/(\d{3,4})/[^/]*\.m3u8""").find(url)
+                ?.groupValues?.get(1)?.toIntOrNull()
+                ?: stream.quality?.filter { it.isDigit() }?.toIntOrNull()
+                ?: Qualities.Unknown.value
+            val language = Regex("""\[(\w+)]""").find(stream.name.orEmpty())
+                ?.groupValues?.get(1)
+            val label = listOfNotNull(
+                "$name PlayAPI CastleTV",
+                language,
+                if (quality > 0) "${quality}p" else null
+            ).joinToString(" ")
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = label,
+                    url = url,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "$mainUrl/"
+                    this.quality = quality
+                    this.headers = headers
+                }
+            )
+            found = true
         }
         return found
     }
@@ -562,5 +623,17 @@ class CrunchyrollProvider : MainAPI() {
     data class MoonflixResponse(
         @JsonProperty("available") val available: Boolean? = null,
         @JsonProperty("sources") val sources: List<MoonflixSourceDto>? = null
+    )
+
+    data class PlayApiStreamDto(
+        @JsonProperty("name") val name: String? = null,
+        @JsonProperty("url") val url: String? = null,
+        @JsonProperty("quality") val quality: String? = null,
+        @JsonProperty("provider") val provider: String? = null
+    )
+
+    data class PlayApiResponse(
+        @JsonProperty("success") val success: Boolean? = null,
+        @JsonProperty("streams") val streams: List<PlayApiStreamDto>? = null
     )
 }
