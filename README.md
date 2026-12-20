@@ -32,6 +32,10 @@ Pushing to `main` runs GitHub Actions, which builds the plugins with
 
 ## What's new
 
+- v2 (all providers): Playback round 2. Added the PlayAPI CastleTV HLS
+  server (proven playlist and segment bytes) after Moonflix, and primary
+  and direct stream links now send browser-style origin-only referer
+  headers instead of the full watch-page URL.
 - Split release: each OTT section is now its own provider (Trending, Latest
   Release, Netflix, Prime Video, JioHotstar, SonyLIV, Crunchyroll, MX Player
   and Kids), with the playback fix included.
