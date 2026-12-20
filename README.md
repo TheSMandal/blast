@@ -32,6 +32,11 @@ Pushing to `main` runs GitHub Actions, which builds the plugins with
 
 ## What's new
 
+- v3 (all providers): Playback round 3. The PlayAPI CastleTV server now
+  loads from the main PlayAPI endpoint first (the previous endpoint often
+  omitted CastleTV entirely and returned nothing for series), with the
+  previous endpoint kept as fallback, so the CastleTV server appears
+  reliably for both movies and series.
 - v2 (all providers): Playback round 2. Added the PlayAPI CastleTV HLS
   server (proven playlist and segment bytes) after Moonflix, and primary
   and direct stream links now send browser-style origin-only referer
