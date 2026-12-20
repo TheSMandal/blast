@@ -201,16 +201,29 @@ class OTTBlastProvider : MainAPI() {
         val season = parts.getOrNull(2)
         val episode = parts.getOrNull(3)
 
+        var found = false
+
+        // Moonflix (site server "Hindi · Multi-audio") first: its HLS
+        // playlist and segment bytes are proven reachable from a
+        // non-browser client, unlike the primary CDN route below.
+        found = loadMoonflixLinks(type, id, season, episode, callback) || found
+
         val watchUrl = buildString {
             append("$mainUrl/watch-tmdb/$id?type=$type")
             if (season != null) append("&se=$season")
             if (episode != null) append("&ep=$episode")
         }
-        val html = app.get(watchUrl, headers = headers).text
+        val html = try {
+            app.get(watchUrl, headers = headers).text
+        } catch (e: Exception) {
+            return found
+        }
         val et = Regex("""data-et="([^"]+)"""").find(html)?.groupValues?.get(1)
-            ?: return false
+            ?: return found
         val px = Regex("""data-px="([^"]+)"""").find(html)?.groupValues?.get(1)
             ?.replace("&amp;", "&")
+        val proxyBase = Regex("""data-proxy-base="([^"]+)"""").find(html)
+            ?.groupValues?.get(1)?.replace("&amp;", "&")
 
         val embedUrl = buildString {
             append("$mainUrl/api/embed-tmdb/$id?type=$type")
@@ -218,24 +231,61 @@ class OTTBlastProvider : MainAPI() {
             if (episode != null) append("&ep=$episode")
             append("&et=").append(URLEncoder.encode(et, "UTF-8"))
         }
-        val embed = app.get(
-            embedUrl,
-            headers = headers + ("Referer" to watchUrl)
-        ).parsed<EmbedResponse>()
-        if (embed.ok != true) return false
+        val embed = try {
+            app.get(
+                embedUrl,
+                headers = headers + ("Referer" to watchUrl)
+            ).parsed<EmbedResponse>()
+        } catch (e: Exception) {
+            return found
+        }
+        if (embed.ok != true) return found
 
-        var found = false
         val streams = embed.streams.orEmpty()
             .filter { !it.url.isNullOrBlank() }
             .sortedByDescending { it.resolution ?: 0 }
 
-        // Primary playback URL used by the site itself: signed MP4 through
-        // its proxy (data-px signature from the watch page).
+        // Playback URL exactly as the site's own player builds it: when
+        // data-proxy-base is an absolute worker URL, the stream goes
+        // straight to that worker signed with the embed response exp/sig
+        // (data-px is NOT a valid worker signature). Only a relative
+        // proxy base uses data-px for hakunaymatata hosts.
+        fun proxiedUrl(streamUrl: String): String? {
+            val base = proxyBase?.takeIf { it.isNotBlank() } ?: "/api/proxy/video"
+            val absolute = base.startsWith("http://") || base.startsWith("https://")
+            val separator = if (absolute) "/?" else "?"
+            val root = if (absolute) base.trimEnd('/') else "$mainUrl$base"
+            val url = "$root$separator" + "url=" + URLEncoder.encode(streamUrl, "UTF-8")
+            return when {
+                !absolute && !px.isNullOrBlank() &&
+                    streamUrl.contains("hakunaymatata.com", ignoreCase = true) -> url + px
+                !embed.sig.isNullOrBlank() && embed.exp != null ->
+                    url + "&exp=${embed.exp}&sig=" + URLEncoder.encode(embed.sig, "UTF-8")
+                else -> null
+            }
+        }
+
         for (stream in streams) {
             val quality = stream.resolution ?: Qualities.Unknown.value
-            if (!px.isNullOrBlank()) {
-                val proxied = "$mainUrl/api/proxy/video?url=" +
-                    URLEncoder.encode(stream.url, "UTF-8") + px
+            val proxied = proxiedUrl(stream.url!!) ?: continue
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "$name ${quality}p",
+                    url = proxied,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = watchUrl
+                    this.quality = quality
+                    this.headers = headers
+                }
+            )
+            found = true
+        }
+        if (streams.isEmpty() && !embed.mp4.isNullOrBlank()) {
+            val quality = embed.resolution?.toIntOrNull() ?: Qualities.Unknown.value
+            val proxied = proxiedUrl(embed.mp4)
+            if (proxied != null) {
                 callback(
                     newExtractorLink(
                         source = name,
@@ -250,39 +300,6 @@ class OTTBlastProvider : MainAPI() {
                 )
                 found = true
             }
-        }
-        // Direct signed MP4 as a backup route for the same qualities.
-        for (stream in streams) {
-            val quality = stream.resolution ?: Qualities.Unknown.value
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name Direct ${quality}p",
-                    url = stream.url!!,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = watchUrl
-                    this.quality = quality
-                    this.headers = headers
-                }
-            )
-            found = true
-        }
-        if (streams.isEmpty() && !embed.mp4.isNullOrBlank()) {
-            val quality = embed.resolution?.toIntOrNull() ?: Qualities.Unknown.value
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name ${quality}p",
-                    url = embed.mp4,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = watchUrl
-                    this.quality = quality
-                    this.headers = headers
-                }
-            )
-            found = true
         }
         embed.m3u8?.takeIf { it.isNotBlank() }?.let { m3u8 ->
             callback(
@@ -312,6 +329,25 @@ class OTTBlastProvider : MainAPI() {
             )
             found = true
         }
+        // Direct signed MP4 last: the embed response itself reports
+        // direct=false / mode=proxy, and the site only probes direct as a
+        // fallback when the proxy route is rejected.
+        for (stream in streams) {
+            val quality = stream.resolution ?: Qualities.Unknown.value
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "$name Direct ${quality}p",
+                    url = stream.url!!,
+                    type = ExtractorLinkType.VIDEO
+                ) {
+                    this.referer = watchUrl
+                    this.quality = quality
+                    this.headers = headers
+                }
+            )
+            found = true
+        }
 
         for (caption in embed.captions.orEmpty()) {
             val captionUrl = caption.url ?: continue
@@ -324,6 +360,58 @@ class OTTBlastProvider : MainAPI() {
         return found
     }
 
+    // Moonflix embed (player.moonflix.website) stream API, as used by its
+    // own player JS: GET {api}/api/stream?tmdb={id}[&type=movie|&s=&e=]
+    // returns HLS sources. Only the main API is used; the player's backup
+    // API is suspended (HTTP 503), so it is not emitted.
+    private suspend fun loadMoonflixLinks(
+        type: String,
+        id: String,
+        season: String?,
+        episode: String?,
+        callback: (ExtractorLink) -> Unit
+    ): Boolean {
+        val apiUrl = buildString {
+            append("https://moon2377-001-site1.itempurl.com/api/stream?tmdb=$id")
+            if (type == "tv") {
+                append("&s=${season ?: "1"}&e=${episode ?: "1"}")
+            } else {
+                append("&type=movie")
+            }
+        }
+        val response = try {
+            app.get(
+                apiUrl,
+                headers = headers + mapOf(
+                    "Referer" to "https://player.moonflix.website/",
+                    "Origin" to "https://player.moonflix.website"
+                )
+            ).parsed<MoonflixResponse>()
+        } catch (e: Exception) {
+            return false
+        }
+        if (response.available == false) return false
+        var found = false
+        for (source in response.sources.orEmpty()) {
+            val url = source.url?.takeIf { it.isNotBlank() } ?: continue
+            val quality = source.quality
+                ?.filter { it.isDigit() }?.toIntOrNull() ?: Qualities.Unknown.value
+            callback(
+                newExtractorLink(
+                    source = name,
+                    name = "$name Moonflix ${quality}p",
+                    url = url,
+                    type = ExtractorLinkType.M3U8
+                ) {
+                    this.referer = "https://embed.filmu.in/"
+                    this.quality = quality
+                    this.headers = headers + ("Referer" to "https://embed.filmu.in/")
+                }
+            )
+            found = true
+        }
+        return found
+    }
     private fun ItemDto.toSearchResponse(): SearchResponse? {
         val itemId = tmdbId?.takeIf { it > 0 } ?: return null
         val itemTitle = title?.takeIf { it.isNotBlank() } ?: return null
@@ -472,6 +560,18 @@ class OTTBlastProvider : MainAPI() {
         @JsonProperty("dashUrl") val dashUrl: String? = null,
         @JsonProperty("resolution") val resolution: String? = null,
         @JsonProperty("streams") val streams: List<StreamDto>? = null,
-        @JsonProperty("captions") val captions: List<CaptionDto>? = null
+        @JsonProperty("captions") val captions: List<CaptionDto>? = null,
+        @JsonProperty("exp") val exp: Long? = null,
+        @JsonProperty("sig") val sig: String? = null
+    )
+
+    data class MoonflixSourceDto(
+        @JsonProperty("url") val url: String? = null,
+        @JsonProperty("quality") val quality: String? = null
+    )
+
+    data class MoonflixResponse(
+        @JsonProperty("available") val available: Boolean? = null,
+        @JsonProperty("sources") val sources: List<MoonflixSourceDto>? = null
     )
 }
