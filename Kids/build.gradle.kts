@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Kids and family movies and series with search, details, episodes and multi-quality streams."
