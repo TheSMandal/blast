@@ -32,6 +32,11 @@ Pushing to `main` runs GitHub Actions, which builds the plugins with
 
 ## What's new
 
+- v4 (all providers): Playback round 4. Reverted the PlayAPI CastleTV
+  server to the previous worker endpoint only. The main endpoint added in
+  v3 could hang for a long time while loading servers, which coincided
+  with Moonflix playback stopping; Moonflix is again independent of that
+  stage. No section or rail changes.
 - v3 (all providers): Playback round 3. The PlayAPI CastleTV server now
   loads from the main PlayAPI endpoint first (the previous endpoint often
   omitted CastleTV entirely and returned nothing for series), with the
