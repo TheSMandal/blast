@@ -1,4 +1,4 @@
-version = 2
+version = 3
 
 cloudstream {
     description = "Crunchyroll anime series and movies with search, details, episodes and multi-quality streams."
