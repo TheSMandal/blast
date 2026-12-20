@@ -352,17 +352,18 @@ class JioHotstarProvider : MainAPI() {
         return found
     }
 
-    // PlayAPI (site server "Backup", playapi1.pages.dev -> playapi.cyou)
-    // stream API, as used by its own player JS. Only CastleTV HLS streams
-    // are emitted: playlist and segment bytes were proven reachable from a
-    // non-browser client with the exact headers the app player sends.
-    // Other returned providers were not proven (HubCloud drive pages,
-    // DahmerMovies 403, StreamFlix closed, Vidlink info pages), so they
-    // are not emitted as fake servers.
-    // Main API first, worker API as fallback: live checks (2026-12-21)
-    // showed the worker response often omits CastleTV entirely (and
-    // returns no streams for tested series), while the main API returned
-    // CastleTV for both movie and series and answered faster.
+    // PlayAPI (site server "Backup") stream API, as used by its own
+    // player JS. Only CastleTV HLS streams are emitted: playlist and
+    // segment bytes were proven reachable from a non-browser client with
+    // the exact headers the app player sends. Other returned providers
+    // were not proven (HubCloud drive pages, DahmerMovies 403,
+    // StreamFlix closed, Vidlink info pages), so they are not emitted as
+    // fake servers.
+    // Worker API only. The main API endpoint was tried first in v3, but
+    // its cold calls can hang for a very long time in this sequential
+    // stage after Moonflix, which coincided with Moonflix playback
+    // stopping on the test phone. Reverted to the v2 worker-only call so
+    // Moonflix stays independent of that stage.
     private suspend fun loadPlayApiLinks(
         type: String,
         id: String,
@@ -378,7 +379,6 @@ class JioHotstarProvider : MainAPI() {
         var found = false
         val seen = mutableSetOf<String>()
         for (base in listOf(
-            "https://playapi.cyou",
             "https://tmdb-embed-api.stayawayx.workers.dev"
         )) {
             if (found) break
