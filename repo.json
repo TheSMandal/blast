@@ -3,6 +3,7 @@
   "description": "CloudStream plugin repository for FilmAdultProvider",
   "manifestVersion": 1,
   "pluginLists": [
+    "https://raw.githubusercontent.com/TheSMandal/blast/builds/plugins.json",
     "https://cdn.jsdelivr.net/gh/TheSMandal/blast@builds/plugins.json"
   ]
 }
