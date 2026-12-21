@@ -1,4 +1,4 @@
-version = 5
+version = 6
 
 cloudstream {
     description = "Trending, Latest Release, Netflix, Prime Video, JioHotstar, SonyLIV, Crunchyroll, MX Player and Kids movies and series with search, details, episodes and multi-quality streams."
