@@ -163,7 +163,8 @@ class SonyLIVProvider : MainAPI() {
                     headers = headers
                 ).parsed<CuratedResponse>()
                 curated.rails.orEmpty().forEach { rail ->
-                    val items = rail.items.orEmpty().mapNotNull { it.toSearchResponse() }
+                    val items = filterItemsByLanguage(rail.items.orEmpty())
+                        .mapNotNull { it.toSearchResponse() }
                     if (items.isNotEmpty()) {
                         lists += HomePageList(rail.title ?: "Trending", items)
                     }
@@ -179,7 +180,8 @@ class SonyLIVProvider : MainAPI() {
         if (requestedPlatform != null && discover.platform != requestedPlatform) {
             return newHomePageResponse(request, emptyList(), false)
         }
-        val items = discover.items.orEmpty().mapNotNull { it.toSearchResponse() }
+        val items = filterItemsByLanguage(discover.items.orEmpty())
+            .mapNotNull { it.toSearchResponse() }
         val hasNext = page < (discover.totalPages ?: page)
         return newHomePageResponse(request, items, hasNext)
     }
@@ -194,7 +196,41 @@ class SonyLIVProvider : MainAPI() {
             "$mainUrl/api/catalog/search-hybrid?q=$encoded&page=$page",
             headers = headers
         ).parsed<SearchResponseDto>()
-        val items = response.items.orEmpty().mapNotNull { it.toSearchResponse() }
+        // search-hybrid is global (same Dhoom 3 from every provider).
+        // Keep only candidates proven to belong to THIS platform and
+        // proven to have Hindi/Bengali/English audio.
+        val candidates = response.items.orEmpty().take(12)
+        val items = try {
+            withTimeoutOrNull(20_000L) {
+                coroutineScope {
+                    candidates.chunked(4).flatMap { chunk ->
+                        chunk.map { item ->
+                            async {
+                                val id = item.tmdbId?.takeIf { it > 0 }
+                                    ?: return@async null
+                                val type = if (item.type == "tv") "tv" else "movie"
+                                val details = titleDetails(type, id)
+                                    ?: return@async null
+                                val corners = item.variants.orEmpty()
+                                    .mapNotNull { it.corner?.lowercase() }.toSet()
+                                val languageOk = languagePasses(details) ||
+                                    corners.any {
+                                        it in setOf("hindi", "bengali", "english")
+                                    }
+                                if (!languageOk) return@async null
+                                titleLanguageCache["$type:$id"] = true
+                                if (!belongsToProvider(item, details)) {
+                                    return@async null
+                                }
+                                item.toSearchResponse()
+                            }
+                        }.map { it.await() }
+                    }.filterNotNull()
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }.orEmpty()
         return newSearchResponseList(items, page < (response.totalPages ?: page))
     }
 
@@ -283,6 +319,137 @@ class SonyLIVProvider : MainAPI() {
     // instead of shown broken. Each later stage is hard-bounded and
     // fully guarded, so it can never delay or break Moonflix/PlayAPI
     // emission, which has already happened before they start.
+
+    // ---- Content language + platform-scoped search ----
+    // Discover/search list items carry NO language fields (verified
+    // live: language/original_language/audio params are ignored), so
+    // exact Hindi/Bengali/English content filtering needs the title
+    // endpoint's catalog.audioLangs / originalLanguage per title.
+    // Results are cached per provider instance; rails repeat titles.
+    private val titleLanguageCache =
+        java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+    private val membershipCache =
+        java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
+    private fun languagePasses(details: TitleResponse): Boolean {
+        val langs = details.catalog?.audioLangs.orEmpty()
+            .map { it.lowercase() }.toSet()
+        if (langs.any { it in setOf("hindi", "bengali", "english") }) return true
+        return details.originalLanguage?.lowercase() in setOf("hi", "bn", "en")
+    }
+
+    private suspend fun titleDetails(type: String, id: Int): TitleResponse? = try {
+        withTimeoutOrNull(8_000L) {
+            app.get("$mainUrl/api/catalog/title/$type/$id", headers = headers, timeout = 8)
+                .parsed<TitleResponse>()
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    private suspend fun itemLanguagePasses(item: ItemDto): Boolean {
+        val id = item.tmdbId?.takeIf { it > 0 } ?: return false
+        val type = if (item.type == "tv") "tv" else "movie"
+        val key = "$type:$id"
+        titleLanguageCache[key]?.let { return it }
+        // Search variants already name some audio languages.
+        val corners = item.variants.orEmpty()
+            .mapNotNull { it.corner?.lowercase() }.toSet()
+        if (corners.any { it in setOf("hindi", "bengali", "english") }) {
+            titleLanguageCache[key] = true
+            return true
+        }
+        val details = titleDetails(type, id) ?: return false
+        val passes = languagePasses(details)
+        titleLanguageCache[key] = passes
+        return passes
+    }
+
+    // Keep only titles proven to have Hindi/Bengali/English audio.
+    // Bounded parallel checks; on timeout only already-proven titles
+    // are kept, never unproven ones.
+    private suspend fun filterItemsByLanguage(items: List<ItemDto>): List<ItemDto> {
+        if (items.isEmpty()) return items
+        val checked = try {
+            withTimeoutOrNull(9_000L) {
+                coroutineScope {
+                    items.chunked(10).flatMap { chunk ->
+                        chunk.map { item ->
+                            async { if (itemLanguagePasses(item)) item else null }
+                        }.map { it.await() }
+                    }.filterNotNull()
+                }
+            }
+        } catch (e: Exception) {
+            null
+        }
+        if (checked != null) return checked
+        return items.filter { item ->
+            val id = item.tmdbId ?: return@filter false
+            val type = if (item.type == "tv") "tv" else "movie"
+            titleLanguageCache["$type:$id"] == true
+        }
+    }
+
+    // This provider's platform, from its own rails (null = combined
+    // catalog provider, where every title belongs).
+    private fun providerPlatform(): String? =
+        mainPage.firstNotNullOfOrNull { rail ->
+            Regex("""platform=([^&]+)""").find(rail.data)?.groupValues?.get(1)
+        }
+
+    private fun isKidsProvider(): Boolean =
+        providerPlatform() == null &&
+            mainPage.any { it.data.contains("genre=10751") }
+
+    // Platform membership, proven live: search-hybrid is global and
+    // discover ignores query params, but discover scoped by
+    // platform+type+year+genre is a 1-6 page set that either contains
+    // the title or does not (Dhoom 3: Netflix only). Cached.
+    private suspend fun belongsToProvider(
+        item: ItemDto,
+        details: TitleResponse
+    ): Boolean {
+        val platform = providerPlatform()
+        val kids = isKidsProvider()
+        if (platform == null && !kids) return true
+        val id = item.tmdbId?.takeIf { it > 0 } ?: return false
+        val type = if (item.type == "tv") "tv" else "movie"
+        val cacheKey = "${platform ?: "kids"}:$type:$id"
+        membershipCache[cacheKey]?.let { return it }
+        val year = (details.year ?: item.year)?.toIntOrNull()
+        val genre = details.genres.orEmpty().firstOrNull()?.id
+        var page = 1
+        var totalPages = 1
+        var found = false
+        while (page <= totalPages && page <= 8) {
+            val query = buildString {
+                append("$mainUrl/api/catalog/discover?type=$type&page=$page&sort=popularity")
+                if (platform != null) append("&platform=$platform")
+                if (kids) append("&genre=${if (type == "tv") 10751 else 10751}")
+                else if (genre != null) append("&genre=$genre")
+                if (year != null) append("&year_from=$year&year_to=$year")
+            }
+            val discover = try {
+                withTimeoutOrNull(8_000L) {
+                    app.get(query, headers = headers, timeout = 8)
+                        .parsed<DiscoverResponse>()
+                }
+            } catch (e: Exception) {
+                null
+            } ?: break
+            if (platform != null && discover.platform != platform) break
+            totalPages = discover.totalPages ?: 1
+            if (discover.items.orEmpty().any { it.tmdbId == id }) {
+                found = true
+                break
+            }
+            page++
+        }
+        membershipCache[cacheKey] = found
+        return found
+    }
+
     // Link metadata captured at creation (serverLink) so loadLinks can
     // filter/order/dedupe before anything reaches the app. Identity-keyed:
     // each ExtractorLink instance carries its own entry.
@@ -2106,7 +2273,17 @@ class SonyLIVProvider : MainAPI() {
         @JsonProperty("poster") val poster: String? = null,
         @JsonProperty("backdrop") val backdrop: String? = null,
         @JsonProperty("rating") val rating: Double? = null,
-        @JsonProperty("overview") val overview: String? = null
+        @JsonProperty("overview") val overview: String? = null,
+        @JsonProperty("variants") val variants: List<VariantDto>? = null
+    )
+
+    data class VariantDto(
+        @JsonProperty("corner") val corner: String? = null,
+        @JsonProperty("title") val title: String? = null
+    )
+
+    data class CatalogDto(
+        @JsonProperty("audioLangs") val audioLangs: List<String>? = null
     )
 
     data class DiscoverResponse(
@@ -2135,6 +2312,7 @@ class SonyLIVProvider : MainAPI() {
     )
 
     data class GenreDto(
+        @JsonProperty("id") val id: Int? = null,
         @JsonProperty("name") val name: String? = null
     )
 
@@ -2178,7 +2356,9 @@ class SonyLIVProvider : MainAPI() {
         @JsonProperty("seasons") val seasons: List<SeasonDto>? = null,
         @JsonProperty("initialSeason") val initialSeason: Int? = null,
         @JsonProperty("initialEpisodes") val initialEpisodes: List<EpisodeDto>? = null,
-        @JsonProperty("recommendations") val recommendations: List<ItemDto>? = null
+        @JsonProperty("recommendations") val recommendations: List<ItemDto>? = null,
+        @JsonProperty("originalLanguage") val originalLanguage: String? = null,
+        @JsonProperty("catalog") val catalog: CatalogDto? = null
     )
 
     data class SeasonResponse(
