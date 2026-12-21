@@ -1,0 +1,78 @@
+name: Update
+
+concurrency:
+  group: "build"
+  cancel-in-progress: true
+
+on:
+  push:
+    branches:
+      - main
+    paths-ignore:
+      - '*.md'
+      - 'repo.json'
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          path: "src"
+
+      - name: Checkout builds
+        uses: actions/checkout@v4
+        with:
+          ref: "builds"
+          path: "builds"
+
+      - name: Clean old builds
+        run: rm -f $GITHUB_WORKSPACE/builds/*.cs3 $GITHUB_WORKSPACE/builds/*.json
+
+      - name: Setup JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Check Android SDK
+        run: |
+          echo "ANDROID_HOME=$ANDROID_HOME"
+          ls "$ANDROID_HOME/platforms" || ls /usr/local/lib/android/sdk/platforms
+
+      - name: Update Plugins
+        run: |
+          cd $GITHUB_WORKSPACE/src
+          if ls archive/notes/misc/*/build.gradle.kts >/dev/null 2>&1; then
+            chmod +x gradlew
+            ./gradlew make makePluginsJson
+            cp archive/notes/misc/**/build/*.cs3 $GITHUB_WORKSPACE/builds || true
+            python3 - <<'PYEOF'
+          import json, base64, os
+          mapping = json.loads(base64.b64decode("eyJhMDEiOiAiWmF5biBQbGF5IiwgImEwMiI6ICJOZXRmbGl4IiwgImEwMyI6ICJQcmltZSBWaWRlbyIsICJhMDQiOiAiSmlvSG90c3RhciIsICJhMDUiOiAiU29ueUxJViIsICJhMDYiOiAiWmVlNSIsICJhMDciOiAiTVggUGxheWVyIiwgImEwOCI6ICJBcHBsZSBUVisiLCAiYTA5IjogIkNydW5jaHlyb2xsIiwgImExMCI6ICJLaWRzIn0="))
+          try:
+              data = json.load(open("build/plugins.json"))
+          except Exception:
+              data = []
+          for entry in data:
+              if entry.get("internalName") in mapping:
+                  entry["name"] = mapping[entry["internalName"]]
+          data.sort(key=lambda e: e.get("internalName", ""))
+          json.dump(data, open(os.path.join(os.environ["GITHUB_WORKSPACE"], "builds", "p-7xd2m9ka4f.json"), "w"), indent=4)
+          PYEOF
+          else
+            echo '[]' > $GITHUB_WORKSPACE/builds/p-7xd2m9ka4f.json
+          fi
+
+      - name: Push builds
+        run: |
+          cd $GITHUB_WORKSPACE/builds
+          git config --local user.email "actions@github.com"
+          git config --local user.name "GitHub Actions"
+          git add .
+          git commit --amend -m "Update" || exit 0
+          git push --force
