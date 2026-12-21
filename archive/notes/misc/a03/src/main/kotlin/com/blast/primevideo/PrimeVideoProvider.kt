@@ -119,10 +119,12 @@ class PrimeVideoProvider : MainAPI() {
     // the API exactly: a wrong platform silently returns unfiltered results.
     override val mainPage = mainPageOf(
         "curated-rail:indian" to "Latest Indian Films",
+        "curated-rail:bollywood" to "Bollywood",
+        "curated-rail:south" to "South Hindi Dub",
+        "platform=PrimeVideo&type=movie&sort=release" to "Latest Movie Releases",
+        "platform=PrimeVideo&type=tv&sort=release" to "Latest Web Series Releases",
         "platform=PrimeVideo&type=movie&sort=popularity" to "Popular Movies",
         "platform=PrimeVideo&type=tv&sort=popularity" to "Popular Series",
-        "platform=PrimeVideo&type=movie&sort=release" to "Latest Movies",
-        "platform=PrimeVideo&type=tv&sort=release" to "Latest Series",
         "platform=PrimeVideo&type=movie&sort=rating" to "Top Rated Movies",
         "platform=PrimeVideo&type=tv&sort=rating" to "Top Rated Series",
         "platform=PrimeVideo&type=movie&year_from=2024&sort=popularity" to "Recent Hits",
@@ -195,6 +197,88 @@ class PrimeVideoProvider : MainAPI() {
             }
             return newHomePageResponse(lists, false)
         }
+
+        if (request.data.startsWith("curated-section:") || request.data == "bengali-rail") {
+            if (page > 1) return newHomePageResponse(request, emptyList(), false)
+            val items = try {
+                if (request.data == "bengali-rail") {
+                    // Bengali-original titles verified live per title:
+                    // seed searches find candidates, the title endpoint
+                    // must prove originalLanguage=bn. No fake rail.
+                    val seeds = listOf(
+                        "Bohurupi", "Khadaan", "Projapati", "Dawshom Awbotaar",
+                        "Double Feluda", "Byomkesh", "Baishe Srabon",
+                        "Chander Pahar", "Amazon Obhijan", "Kishmish",
+                        "Belashuru", "Tonic", "Haami", "Goynar Baksho",
+                        "Feluda", "Projapoti"
+                    )
+                    withTimeoutOrNull(20_000L) {
+                        coroutineScope {
+                            val found = seeds.chunked(4).flatMap { chunk ->
+                                chunk.map { seed ->
+                                    async {
+                                        val encoded = URLEncoder.encode(seed, "UTF-8")
+                                        runCatching {
+                                            app.get(
+                                                "$mainUrl/api/catalog/search-hybrid?q=$encoded",
+                                                headers = headers
+                                            ).parsed<SearchResponseDto>().items.orEmpty()
+                                                .take(3)
+                                        }.getOrDefault(emptyList())
+                                    }
+                                }.map { it.await() }
+                            }.flatten()
+                                .filter { (it.tmdbId ?: 0) > 0 }
+                                .distinctBy { "${it.type}:${it.tmdbId}" }
+                            found.chunked(6).flatMap { chunk ->
+                                chunk.map { item ->
+                                    async {
+                                        val id = item.tmdbId ?: return@async null
+                                        val type = if (item.type == "tv") "tv" else "movie"
+                                        val details = titleDetails(type, id)
+                                            ?: return@async null
+                                        if (details.originalLanguage?.lowercase() != "bn") {
+                                            return@async null
+                                        }
+                                        item
+                                    }
+                                }.map { it.await() }
+                            }.filterNotNull()
+                        }
+                    }.orEmpty()
+                } else {
+                    // Website curated rails as their own top sections
+                    // (Bollywood / South Hindi Dub / Hollywood), fetched
+                    // live on every open so new website content appears
+                    // automatically in the right section.
+                    val railTitle = when (request.data) {
+                        "curated-section:bollywood" -> "Bollywood"
+                        "curated-section:south" -> "South Indian Hits"
+                        else -> "Hollywood"
+                    }
+                    val curated = app.get(
+                        "$mainUrl/api/catalog/curated/trending",
+                        headers = headers
+                    ).parsed<CuratedResponse>()
+                    val clean = curated.rails.orEmpty()
+                        .firstOrNull { it.title == railTitle }
+                        ?.items.orEmpty()
+                        .filter { item ->
+                            (item.tmdbId ?: 0) > 0 &&
+                                item.source != "aoneroom-direct" &&
+                                !(item.title?.contains("[CAM]", ignoreCase = true) ?: false)
+                        }
+                    filterItemsByLanguage(clean)
+                }
+            } catch (e: Exception) {
+                emptyList()
+            }
+            return newHomePageResponse(
+                request,
+                items.mapNotNull { it.toSearchResponse() },
+                false
+            )
+        }
         if (request.data.startsWith("curated-rail:")) {
             if (page > 1) return newHomePageResponse(request, emptyList(), false)
             // Curated website rails scoped to THIS platform by proven
@@ -203,8 +287,9 @@ class PrimeVideoProvider : MainAPI() {
             // Crunchyroll): a title shows only if it truly belongs
             // to this provider and passes the language rule.
             val sourceRails = when (request.data) {
+                "curated-rail:south" -> listOf("South Indian Hits")
                 "curated-rail:bollywood", "curated-rail:indian" ->
-                    listOf("Bollywood", "South Indian Hits")
+                    listOf("Bollywood")
                 else -> listOf("Animation & Family")
             }
             val items = try {
@@ -247,16 +332,28 @@ class PrimeVideoProvider : MainAPI() {
                 false
             )
         }
+        val currentYear = java.util.Calendar.getInstance()
+            .get(java.util.Calendar.YEAR)
+        val discoverQuery = if (request.data.contains("sort=release") &&
+            !request.data.contains("year_to=")
+        ) {
+            "${request.data}&year_to=$currentYear"
+        } else {
+            request.data
+        }
         val discover = app.get(
-            "$mainUrl/api/catalog/discover?${request.data}&page=$page",
+            "$mainUrl/api/catalog/discover?$discoverQuery&page=$page",
             headers = headers
         ).parsed<DiscoverResponse>()
         val requestedPlatform = Regex("platform=([^&]+)").find(request.data)?.groupValues?.get(1)
         if (requestedPlatform != null && discover.platform != requestedPlatform) {
             return newHomePageResponse(request, emptyList(), false)
         }
-        val items = filterItemsByLanguage(discover.items.orEmpty())
-            .mapNotNull { it.toSearchResponse() }
+        val items = filterItemsByLanguage(
+            discover.items.orEmpty().filter { item ->
+                (item.year?.toIntOrNull() ?: currentYear) <= currentYear
+            }
+        ).mapNotNull { it.toSearchResponse() }
         val hasNext = page < (discover.totalPages ?: page)
         return newHomePageResponse(request, items, hasNext)
     }
@@ -274,7 +371,10 @@ class PrimeVideoProvider : MainAPI() {
         // search-hybrid is global (same Dhoom 3 from every provider).
         // Keep only candidates proven to belong to THIS platform and
         // proven to have Hindi/Bengali/English audio.
-        val candidates = response.items.orEmpty().take(12)
+        val candidates = response.items.orEmpty()
+            .filter { (it.tmdbId ?: 0) > 0 }
+            .distinctBy { "${it.type}:${it.tmdbId}" }
+            .take(20)
         val items = try {
             withTimeoutOrNull(20_000L) {
                 coroutineScope {
@@ -497,7 +597,7 @@ class PrimeVideoProvider : MainAPI() {
         var page = 1
         var totalPages = 1
         var found = false
-        while (page <= totalPages && page <= 8) {
+        while (page <= totalPages && page <= 16) {
             val query = buildString {
                 append("$mainUrl/api/catalog/discover?type=$type&page=$page&sort=popularity")
                 if (platform != null) append("&platform=$platform")
@@ -599,10 +699,33 @@ class PrimeVideoProvider : MainAPI() {
         val collected = java.util.Collections.synchronizedList(
             mutableListOf<Pair<ExtractorLink, LinkMeta>>()
         )
+        // Two-phase emit: the FIRST verified Hindi/Bengali link goes to
+        // the app immediately so fast-play starts without waiting for
+        // the slowest stage; everything else follows in ONE sorted
+        // batch. (Continuous link-by-link emission during playback
+        // crashed the app before; two emissions do not.)
+        val earlyEmitted = java.util.concurrent.atomic.AtomicReference<ExtractorLink?>(null)
+        val camPattern = Regex(
+            "(?i)(\\bCAM\\b|HDCAM|HDTS|\\bTSRIP\\b|TELESYNC|HALL[ -]?PRINT|\\[CAM\\])"
+        )
         val collectCallback: (ExtractorLink) -> Unit = { link ->
             val meta = synchronized(linkMeta) { linkMeta.remove(link) }
                 ?: LinkMeta(link.name, null, link.quality)
-            collected.add(link to meta)
+            // CAM / hall-print links never show, from any server.
+            if (!camPattern.containsMatchIn(link.name) &&
+                !camPattern.containsMatchIn(meta.server)
+            ) {
+                collected.add(link to meta)
+                if (languageRank(meta.language) <= 1 &&
+                    earlyEmitted.compareAndSet(null, link)
+                ) {
+                    try {
+                        callback(link)
+                    } catch (e: Exception) {
+                        // Early emit never blocks collection.
+                    }
+                }
+            }
         }
         val collectedSubs = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
         val collectSubtitles: (SubtitleFile) -> Unit = { sub -> collectedSubs.add(sub) }
@@ -740,7 +863,9 @@ class PrimeVideoProvider : MainAPI() {
             ) continue
             unknownKept.add(item)
         }
-        val ordered = (deduped + unknownKept).take(36)
+        val ordered = (deduped + unknownKept)
+            .filter { it.first !== earlyEmitted.get() }
+            .take(36)
         // Subtitles: Bengali + English only, one each, emitted with links.
         val seenSubLangs = mutableSetOf<String>()
         for (sub in synchronized(collectedSubs) { collectedSubs.toList() }) {
@@ -757,7 +882,7 @@ class PrimeVideoProvider : MainAPI() {
                 // Subtitles never block playback.
             }
         }
-        var emitted = false
+        var emitted = earlyEmitted.get() != null
         for ((link, _) in ordered) {
             try {
                 callback(link)
