@@ -1,4 +1,4 @@
-version = 1
+version = 2
 
 cloudstream {
     description = "Movies and series with categories, search, details and episodes."

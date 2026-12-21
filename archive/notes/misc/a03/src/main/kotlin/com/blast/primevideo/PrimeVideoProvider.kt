@@ -284,6 +284,61 @@ class PrimeVideoProvider : MainAPI() {
     // instead of shown broken. Each later stage is hard-bounded and
     // fully guarded, so it can never delay or break Moonflix/PlayAPI
     // emission, which has already happened before they start.
+    // Link metadata captured at creation (serverLink) so loadLinks can
+    // filter/order/dedupe before anything reaches the app. Identity-keyed:
+    // each ExtractorLink instance carries its own entry.
+    private data class LinkMeta(val server: String, val language: String?, val quality: Int)
+    private val linkMeta = java.util.Collections.synchronizedMap(
+        java.util.IdentityHashMap<ExtractorLink, LinkMeta>()
+    )
+
+    private data class VerifiedMaster(val heights: List<Int>, val languages: List<String>)
+
+    // Samim's language rule: Hindi first, Bengali second, English third.
+    // Any other KNOWN language is dropped; unknown language is kept only
+    // in a small capped set after the known ones, clearly labelled.
+    private fun languageRank(language: String?): Int = when (language) {
+        "Hindi" -> 0
+        "Bengali" -> 1
+        "English" -> 2
+        null -> 3
+        else -> 4
+    }
+
+    private fun normalizeLanguage(raw: String?): String? {
+        val value = raw?.trim()?.lowercase()?.substringBefore('-')?.substringBefore(' ')
+            ?.takeIf { it.isNotBlank() } ?: return null
+        return when (value) {
+            "hi", "hin", "hindi" -> "Hindi"
+            "bn", "ben", "bengali", "bangla" -> "Bengali"
+            "en", "eng", "english" -> "English"
+            else -> value.replaceFirstChar { it.uppercase() }
+        }
+    }
+
+    // Best language a master offers under Samim's rule. A multi-audio
+    // master containing Hindi is a Hindi link (the player's preferred
+    // audio language selects the Hindi track); a master with only other
+    // languages returns that language so the caller drops it.
+    private fun bestLanguage(languages: List<String>): String? {
+        if (languages.isEmpty()) return null
+        return languages.minByOrNull { languageRank(it) }
+    }
+
+    private fun audioLanguagesFromMaster(playlist: String): List<String> {
+        val languages = mutableListOf<String>()
+        for (line in playlist.lineSequence()) {
+            if (!line.startsWith("#EXT-X-MEDIA") || !line.contains("TYPE=AUDIO")) continue
+            val name = Regex("""NAME="([^"]+)"""").find(line)?.groupValues?.get(1)
+            val code = Regex("""LANGUAGE="([^"]+)"""").find(line)?.groupValues?.get(1)
+            // NAME is often "1. English" / "2. Hindi": strip numbering.
+            val cleaned = name?.replace(Regex("""^\d+\.\s*"""), "")
+            val language = normalizeLanguage(cleaned) ?: normalizeLanguage(code)
+            if (language != null && language !in languages) languages.add(language)
+        }
+        return languages
+    }
+
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -295,13 +350,22 @@ class PrimeVideoProvider : MainAPI() {
         val id = parts.getOrNull(1) ?: return false
         val season = parts.getOrNull(2)
         val episode = parts.getOrNull(3)
-        val lock = Any()
-        val safeCallback: (ExtractorLink) -> Unit = { link ->
-            synchronized(lock) { callback(link) }
+
+        // Collect everything first, emit ONCE at the end, sorted.
+        // Emitting link-by-link while playback had already started (and
+        // opening the server list then) crashed the app, and completion
+        // order buried Hindi links under dozens of others.
+        val collected = java.util.Collections.synchronizedList(
+            mutableListOf<Pair<ExtractorLink, LinkMeta>>()
+        )
+        val collectCallback: (ExtractorLink) -> Unit = { link ->
+            val meta = synchronized(linkMeta) { linkMeta.remove(link) }
+                ?: LinkMeta(link.name, null, link.quality)
+            collected.add(link to meta)
         }
-        val safeSubtitles: (SubtitleFile) -> Unit = { sub ->
-            synchronized(lock) { subtitleCallback(sub) }
-        }
+        val collectedSubs = java.util.Collections.synchronizedList(mutableListOf<SubtitleFile>())
+        val collectSubtitles: (SubtitleFile) -> Unit = { sub -> collectedSubs.add(sub) }
+
         suspend fun stage(capMs: Long, block: suspend () -> Boolean): Boolean = try {
             withTimeoutOrNull(capMs) { block() } ?: false
         } catch (e: Exception) {
@@ -315,7 +379,6 @@ class PrimeVideoProvider : MainAPI() {
         var vumeto = false
         var primary = false
         var webView = false
-        var primaryWebView = false
         withTimeoutOrNull(24_000L) {
             coroutineScope {
                 val watchDeferred = async {
@@ -325,27 +388,41 @@ class PrimeVideoProvider : MainAPI() {
                         null
                     }
                 }
+                // Direct stages concurrently; every cap INCLUDES
+                // verification, so no stage is cut mid-verification
+                // (that silently ate Moonflix/CastleTV links before).
                 val jobs = mutableListOf<kotlinx.coroutines.Deferred<Unit>>()
-                jobs += async { moonflix = stage(14_000L) { loadMoonflixLinks(type, id, season, episode, safeCallback) } }
-                jobs += async { playApi = stage(16_000L) { loadPlayApiLinks(type, id, season, episode, safeCallback) } }
-                jobs += async { vidrift = stage(12_000L) { loadVidriftLinks(type, id, season, episode, safeSubtitles, safeCallback) } }
-                jobs += async { vidly = stage(18_000L) { loadVidlyLinks(type, id, season, episode, safeCallback) } }
-                jobs += async { vidbolt = stage(14_000L) { loadVidboltLinks(type, id, season, episode, safeCallback) } }
-                jobs += async { vumeto = stage(18_000L) { loadVumetoLinks(type, id, season, episode, safeCallback) } }
+                jobs += async { moonflix = stage(12_000L) { loadMoonflixLinks(type, id, season, episode, collectCallback) } }
+                jobs += async { playApi = stage(18_000L) { loadPlayApiLinks(type, id, season, episode, collectCallback) } }
+                jobs += async { vidrift = stage(10_000L) { loadVidriftLinks(type, id, season, episode, collectSubtitles, collectCallback) } }
+                jobs += async { vidly = stage(18_000L) { loadVidlyLinks(type, id, season, episode, collectCallback) } }
+                jobs += async { vidbolt = stage(12_000L) { loadVidboltLinks(type, id, season, episode, collectCallback) } }
+                jobs += async { vumeto = stage(16_000L) { loadVumetoLinks(type, id, season, episode, collectCallback) } }
                 jobs += async {
                     val watch = watchDeferred.await()
                     if (watch != null) {
-                        primary = stage(14_000L) {
-                            loadPrimaryLinks(type, id, season, episode, watch, safeSubtitles, safeCallback)
+                        primary = stage(12_000L) {
+                            loadPrimaryLinks(type, id, season, episode, watch, collectSubtitles, collectCallback)
                         }
                     }
                 }
-                jobs += async {
-                    val watch = watchDeferred.await()
-                    // Short grace so direct stages can win first; VidGold
-                    // and HDPlay are always in the WebView list.
-                    kotlinx.coroutines.delay(5_000L)
-                    webView = stage(18_000L) {
+                jobs.forEach { it.await() }
+
+                // WebView stages (VidGold/HDPlay + failed directs) run
+                // ONLY when direct stages found no Hindi/Bengali link,
+                // and strictly one WebView at a time. Running up to
+                // eight WebViews concurrently during playback was a
+                // crash/memory hazard; their language is unknown anyway.
+                val hasPreferred = synchronized(collected) {
+                    collected.any { languageRank(it.second.language) <= 1 }
+                }
+                if (!hasPreferred) {
+                    val watch = try {
+                        withTimeoutOrNull(3_000L) { watchDeferred.await() }
+                    } catch (e: Exception) {
+                        null
+                    }
+                    webView = stage(14_000L) {
                         loadWebViewServers(
                             type, id, season, episode, watch,
                             includeVidrift = !vidrift,
@@ -353,22 +430,102 @@ class PrimeVideoProvider : MainAPI() {
                             includeVidbolt = !vidbolt,
                             includeVumeto = !vumeto,
                             includePlayApi = !playApi,
-                            callback = safeCallback
+                            callback = collectCallback
                         )
                     }
-                }
-                jobs += async {
-                    val watch = watchDeferred.await()
-                    kotlinx.coroutines.delay(7_000L)
                     if (!primary && watch != null) {
-                        primaryWebView = stage(16_000L) { loadPrimaryWebView(watch, safeCallback) }
+                        val primaryWebView = stage(10_000L) {
+                            loadPrimaryWebView(watch, collectCallback)
+                        }
+                        if (primaryWebView) primary = true
                     }
                 }
-                jobs.forEach { it.await() }
             }
         }
-        return moonflix || playApi || vidrift || vidly || vidbolt || vumeto ||
-            primary || webView || primaryWebView
+
+        // Filter, dedupe, cap and order: Hindi, Bengali, English, then a
+        // small unknown-language set. Other known languages never show.
+        val serverPriority = listOf(
+            "Moonflix", "CastleTV", "Primary", "Vidrift", "Vidly",
+            "Vidbolt", "Vumeto", "VidGold", "HDPlay"
+        )
+        fun priority(server: String): Int {
+            val index = serverPriority.indexOfFirst { server.startsWith(it) }
+            return if (index >= 0) index else serverPriority.size
+        }
+        val snapshot = synchronized(collected) { collected.toList() }
+        val known = snapshot.filter { languageRank(it.second.language) <= 2 }
+        val unknown = snapshot.filter { it.second.language == null }
+        val deduped = mutableListOf<Pair<ExtractorLink, LinkMeta>>()
+        val seenKeys = mutableSetOf<String>()
+        for (item in known.sortedWith(
+            compareBy<Pair<ExtractorLink, LinkMeta>> { languageRank(it.second.language) }
+                .thenBy { priority(it.second.server) }
+                .thenByDescending { it.second.quality }
+        )) {
+            val meta = item.second
+            val key = "${meta.server}|${meta.language}|${meta.quality}"
+            if (!seenKeys.add(key)) continue
+            // At most 3 qualities per server+language: the highest, a
+            // mid (<=720p) and a low (<=480p) when they exist.
+            val sameGroup = deduped.filter {
+                it.second.server == meta.server && it.second.language == meta.language
+            }
+            if (sameGroup.size >= 3) continue
+            if (sameGroup.size == 1 && meta.quality > 720 &&
+                sameGroup.none { it.second.quality <= 720 }
+            ) {
+                // keep scanning for a mid quality instead of a 2nd high one
+                val hasMidLater = known.any {
+                    it.second.server == meta.server &&
+                        it.second.language == meta.language &&
+                        it.second.quality in 481..720
+                }
+                if (hasMidLater) continue
+            }
+            deduped.add(item)
+        }
+        val unknownKept = mutableListOf<Pair<ExtractorLink, LinkMeta>>()
+        for (item in unknown.sortedWith(
+            compareBy<Pair<ExtractorLink, LinkMeta>> { priority(it.second.server) }
+                .thenByDescending { it.second.quality }
+        )) {
+            if (unknownKept.size >= 8) break
+            val meta = item.second
+            if (unknownKept.count { it.second.server == meta.server } >= 2) continue
+            if (deduped.any {
+                    it.second.server == meta.server && it.second.quality == meta.quality
+                }
+            ) continue
+            unknownKept.add(item)
+        }
+        val ordered = (deduped + unknownKept).take(36)
+        // Subtitles: Bengali + English only, one each, emitted with links.
+        val seenSubLangs = mutableSetOf<String>()
+        for (sub in synchronized(collectedSubs) { collectedSubs.toList() }) {
+            val lang = sub.lang.lowercase()
+            val key = when {
+                lang.contains("bengali") || lang.contains("bangla") || lang == "bn" -> "bn"
+                lang.contains("english") || lang == "en" -> "en"
+                else -> continue
+            }
+            if (!seenSubLangs.add(key)) continue
+            try {
+                subtitleCallback(sub)
+            } catch (e: Exception) {
+                // Subtitles never block playback.
+            }
+        }
+        var emitted = false
+        for ((link, _) in ordered) {
+            try {
+                callback(link)
+                emitted = true
+            } catch (e: Exception) {
+                // One bad link must not lose the rest.
+            }
+        }
+        return emitted
     }
 
     private suspend fun loadMoonflixLinks(
@@ -427,7 +584,10 @@ class PrimeVideoProvider : MainAPI() {
         for (source in allSources) {
             val url = source.url?.takeIf { it.isNotBlank() } ?: continue
             if (!seenUrls.add(url)) continue
-            val heights = verifiedVariantHeights(url, "https://embed.filmu.in/") ?: continue
+            val verified = verifiedVariantHeights(url, "https://embed.filmu.in/") ?: continue
+            val heights = verified.heights
+            val language = bestLanguage(verified.languages)
+            if (languageRank(language) > 3) continue
             val apiQuality = when {
                 source.quality.equals("4K", ignoreCase = true) -> 2160
                 else -> source.quality?.filter { it.isDigit() }?.toIntOrNull()
@@ -437,14 +597,14 @@ class PrimeVideoProvider : MainAPI() {
                 // Playable master without RESOLUTION tags and an "Auto"
                 // API label: emit once as Auto, never as a fake height.
                 if (emittedHeights.add(0)) {
-                    callback(serverLink(url, "Moonflix", 0, "Auto", "https://embed.filmu.in/"))
+                    callback(serverLink(url, "Moonflix", 0, "Auto", "https://embed.filmu.in/", language))
                     found = true
                 }
                 continue
             }
             for (height in linkHeights.sortedDescending()) {
                 if (!emittedHeights.add(height)) continue
-                callback(serverLink(url, "Moonflix", height, "${height}p", "https://embed.filmu.in/"))
+                callback(serverLink(url, "Moonflix", height, "${height}p", "https://embed.filmu.in/", language))
                 found = true
             }
         }
@@ -475,22 +635,30 @@ class PrimeVideoProvider : MainAPI() {
         val foundRef = java.util.concurrent.atomic.AtomicBoolean(false)
         suspend fun process(response: PlayApiResponse?) {
             if (response == null) return
+            // Hindi/Bengali/English only, preferred languages first,
+            // before the cap — a Tamil/Telugu/Kannada block must never
+            // push the Hindi stream out of the verified set.
             val streams = response.streams.orEmpty()
                 .filter { it.url?.contains(".m3u8") == true }
-                .take(6)
+                .filter { languageRank(serverLabel(it).second) <= 3 }
+                .sortedBy { languageRank(serverLabel(it).second) }
+                .take(8)
             coroutineScope {
                 streams.map { stream ->
                     async {
                         val url = stream.url ?: return@async
                         if (!seenUrls.add(url)) return@async
-                        val heights = try {
-                            withTimeoutOrNull(8_000L) {
+                        val verified = try {
+                            withTimeoutOrNull(6_000L) {
                                 verifiedVariantHeights(url, "$mainUrl/")
                             }
                         } catch (e: Exception) {
                             null
                         } ?: return@async
-                        val server = serverLabel(stream)
+                        val heights = verified.heights
+                        val (server, namedLanguage) = serverLabel(stream)
+                        val language = namedLanguage ?: bestLanguage(verified.languages)
+                        if (languageRank(language) > 3) return@async
                         val apiQuality = stream.quality?.filter { it.isDigit() }?.toIntOrNull()
                             ?: stream.name?.let {
                                 Regex("([0-9]{3,4})p").find(it)?.groupValues?.get(1)?.toIntOrNull()
@@ -498,13 +666,13 @@ class PrimeVideoProvider : MainAPI() {
                         val linkHeights = heights.ifEmpty { listOfNotNull(apiQuality) }
                         if (linkHeights.isEmpty()) {
                             if (emitted.add("$server:0")) {
-                                callback(serverLink(url, server, 0, "Auto", "$mainUrl/"))
+                                callback(serverLink(url, server, 0, "Auto", "$mainUrl/", language))
                                 foundRef.set(true)
                             }
                         } else {
                             for (height in linkHeights.sortedDescending()) {
                                 if (!emitted.add("$server:$height")) continue
-                                callback(serverLink(url, server, height, "${height}p", "$mainUrl/"))
+                                callback(serverLink(url, server, height, "${height}p", "$mainUrl/", language))
                                 foundRef.set(true)
                             }
                         }
@@ -515,7 +683,7 @@ class PrimeVideoProvider : MainAPI() {
         coroutineScope {
             val main = async {
                 val response = try {
-                    withTimeoutOrNull(10_000L) {
+                    withTimeoutOrNull(8_000L) {
                         app.get("https://playapi.cyou/$path", headers = headers, timeout = 9)
                             .parsed<PlayApiResponse>()
                     }
@@ -526,7 +694,7 @@ class PrimeVideoProvider : MainAPI() {
             }
             val worker = async {
                 val response = try {
-                    withTimeoutOrNull(10_000L) {
+                    withTimeoutOrNull(8_000L) {
                         app.get(
                             "https://tmdb-embed-api.stayawayx.workers.dev/$path",
                             headers = headers, timeout = 9
@@ -573,14 +741,17 @@ class PrimeVideoProvider : MainAPI() {
         var found = false
         val emittedHeights = mutableSetOf<Int>()
         for (master in masters) {
-            val heights = try {
+            val verified = try {
                 verifiedVariantHeights(master, "https://embed.vidrift.net/")
             } catch (e: Exception) {
                 null
             } ?: continue
+            val heights = verified.heights
+            val language = bestLanguage(verified.languages)
+            if (languageRank(language) > 3) continue
             if (heights.isEmpty()) {
                 if (emittedHeights.add(0)) {
-                    callback(serverLink(master, "Vidrift", 0, "Auto", "https://embed.vidrift.net/"))
+                    callback(serverLink(master, "Vidrift", 0, "Auto", "https://embed.vidrift.net/", language))
                     found = true
                 }
                 continue
@@ -590,7 +761,7 @@ class PrimeVideoProvider : MainAPI() {
                 callback(
                     serverLink(
                         master, "Vidrift", height, "${height}p",
-                        "https://embed.vidrift.net/"
+                        "https://embed.vidrift.net/", language
                     )
                 )
                 found = true
@@ -661,7 +832,7 @@ class PrimeVideoProvider : MainAPI() {
             "flux", "citadel", "ember", "comet"
         )
         val payloads = try {
-            withTimeoutOrNull(20_000L) {
+            withTimeoutOrNull(9_000L) {
                 coroutineScope {
                     providers.map { provider ->
                         async {
@@ -698,22 +869,34 @@ class PrimeVideoProvider : MainAPI() {
         val objectRegex = Regex("""\{[^{}]*"url"\s*:\s*"[^"]+"[^{}]*\}""")
         fun field(obj: String, name: String): String? =
             Regex("\"" + name + "\"\\s*:\\s*\"([^\"]*)\"").find(obj)?.groupValues?.get(1)
-        val streams = mutableListOf<Triple<String, String, String>>()
-        for (json in payloads) {
+        data class VidlyStream(
+            val url: String, val type: String, val obj: String, val provider: String
+        )
+        val streams = mutableListOf<VidlyStream>()
+        for ((providerIndex, json) in payloads.withIndex()) {
             if (json.isNullOrBlank()) continue
             for (match in objectRegex.findAll(json)) {
                 val obj = match.value
                 val url = field(obj, "url")?.replace("\\/", "/") ?: continue
                 if (!seenUrls.add(url)) continue
-                streams += Triple(url, field(obj, "type")?.lowercase() ?: "", obj)
+                // Hindi/Bengali/English only: known other languages are
+                // dropped before verification, never shown.
+                if (languageRank(normalizeLanguage(field(obj, "language"))) > 3) continue
+                streams += VidlyStream(
+                    url, field(obj, "type")?.lowercase() ?: "", obj,
+                    providers.getOrNull(providerIndex) ?: "vidly"
+                )
             }
         }
+        // Preferred languages verified first, so the cap can never cut
+        // the Hindi streams behind English/Tamil/etc. ones.
+        streams.sortBy { languageRank(normalizeLanguage(field(it.obj, "language"))) }
         coroutineScope {
-            streams.take(24).map { (url, streamType, obj) ->
+            streams.take(24).map { (url, streamType, obj, provider) ->
                 async {
                     val qualityLabel = field(obj, "quality") ?: ""
                     val label = field(obj, "label") ?: ""
-                    val language = field(obj, "language")
+                    val language = normalizeLanguage(field(obj, "language"))
                     val noReferrer = obj.contains("\"noReferrer\":true") ||
                         obj.contains("\"noReferrer\": true")
                     val quality = when {
@@ -725,14 +908,11 @@ class PrimeVideoProvider : MainAPI() {
                         quality > 0 -> "${quality}p"
                         else -> "Auto"
                     }
-                    var server = "Vidly " + label
-                        .replace(Regex("""\s*·.*$"""), "")
-                        .replace(Regex("""\s+4K$"""), "")
-                        .trim()
-                        .ifBlank { "Vidly" }
-                    if (!language.isNullOrBlank() && !server.contains(language, ignoreCase = true)) {
-                        server = "$server $language"
-                    }
+                    // Recognisable sub-server name; the language goes
+                    // in the link name via serverLink, never duplicated
+                    // here (the app reads ONE language word from the
+                    // name, so a second word breaks its Hindi priority).
+                    val server = "Vidly " + provider.replaceFirstChar { it.uppercase() }
                     val referers = if (noReferrer) listOf("") else listOf("https://vidly.pro/", "")
                     for (referer in referers) {
                         val playbackHeaders = if (referer.isBlank()) {
@@ -740,10 +920,17 @@ class PrimeVideoProvider : MainAPI() {
                         } else {
                             mapOf("User-Agent" to USER_AGENT, "Referer" to referer)
                         }
+                        var masterLanguage: String? = null
                         val verified = try {
-                            withTimeoutOrNull(8_000L) {
+                            withTimeoutOrNull(6_000L) {
                                 if (streamType == "hls" || url.contains(".m3u8")) {
-                                    verifiedVariantHeights(url, referer, playbackHeaders) != null
+                                    val master = verifiedVariantHeights(
+                                        url, referer, playbackHeaders
+                                    )
+                                    masterLanguage = master?.let {
+                                        bestLanguage(it.languages)
+                                    }
+                                    master != null
                                 } else {
                                     verifyVideoUrl(url, playbackHeaders)
                                 }
@@ -752,9 +939,11 @@ class PrimeVideoProvider : MainAPI() {
                             false
                         }
                         if (!verified) continue
+                        val linkLanguage = language ?: masterLanguage
+                        if (languageRank(linkLanguage) > 3) continue
                         callback(
                             serverLink(
-                                url, server, quality, displayLabel, referer,
+                                url, server, quality, displayLabel, referer, linkLanguage,
                                 if (streamType == "hls" || url.contains(".m3u8")) {
                                     ExtractorLinkType.M3U8
                                 } else {
@@ -917,11 +1106,14 @@ class PrimeVideoProvider : MainAPI() {
                 } else {
                     mapOf("User-Agent" to USER_AGENT, "Referer" to referer)
                 }
-                val heights = try {
+                val verified = try {
                     verifiedVariantHeights(url, referer, playbackHeaders)
                 } catch (e: Exception) {
                     null
                 } ?: continue
+                val heights = verified.heights
+                val language = bestLanguage(verified.languages)
+                if (languageRank(language) > 3) break
                 val linkHeights = heights.ifEmpty {
                     listOf(
                         when {
@@ -936,7 +1128,7 @@ class PrimeVideoProvider : MainAPI() {
                         serverLink(
                             url, "Vidbolt", height,
                             if (height > 0) "${height}p" else "Auto",
-                            referer, ExtractorLinkType.M3U8, playbackHeaders
+                            referer, language, ExtractorLinkType.M3U8, playbackHeaders
                         )
                     )
                     found = true
@@ -980,7 +1172,7 @@ class PrimeVideoProvider : MainAPI() {
             "streamm4u", "vidy-miami", "aniembed"
         )
         val bodies = try {
-            withTimeoutOrNull(25_000L) {
+            withTimeoutOrNull(9_000L) {
                 coroutineScope {
                     providers.map { provider ->
                         async {
@@ -1048,9 +1240,14 @@ class PrimeVideoProvider : MainAPI() {
                             "Sec-Fetch-Site" to "same-origin"
                         )
                     }
+                    var language: String? = null
                     val heights = try {
                         if (url.contains(".m3u8") || url.contains("index.m3u8")) {
-                            verifiedVariantHeights(url, referer, playbackHeaders)
+                            val verified = verifiedVariantHeights(
+                                url, referer, playbackHeaders
+                            )
+                            language = verified?.let { bestLanguage(it.languages) }
+                            verified?.heights
                         } else if (verifyVideoUrl(url, playbackHeaders)) {
                             emptyList()
                         } else {
@@ -1059,6 +1256,7 @@ class PrimeVideoProvider : MainAPI() {
                     } catch (e: Exception) {
                         null
                     } ?: continue
+                    if (languageRank(language) > 3) break
                     val linkHeights = heights.ifEmpty {
                         listOf(
                             qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 0
@@ -1069,7 +1267,7 @@ class PrimeVideoProvider : MainAPI() {
                             serverLink(
                                 url, server, height,
                                 if (height > 0) "${height}p" else "Auto",
-                                referer,
+                                referer, language,
                                 if (url.contains(".m3u8")) {
                                     ExtractorLinkType.M3U8
                                 } else {
@@ -1207,19 +1405,22 @@ class PrimeVideoProvider : MainAPI() {
         // every other HLS master.
         val hlsUrl = response.m3u8?.takeIf { it.isNotBlank() }
         if (hlsUrl != null) {
-            val heights = try {
+            val verified = try {
                 verifiedVariantHeights(hlsUrl, "${watch.origin}/", playbackHeaders)
             } catch (e: Exception) {
                 null
             }
-            if (heights != null) {
+            val heights = verified?.heights
+            val hlsLanguage = verified?.let { bestLanguage(it.languages) }
+            if (heights != null && languageRank(hlsLanguage) <= 3) {
                 val linkHeights = heights.ifEmpty { listOf(0) }
                 for (height in linkHeights.sortedDescending()) {
                     callback(
                         serverLink(
                             hlsUrl, "Primary", height,
                             if (height == 0) "Auto" else "${height}p",
-                            "${watch.origin}/", ExtractorLinkType.M3U8, playbackHeaders
+                            "${watch.origin}/", hlsLanguage,
+                            ExtractorLinkType.M3U8, playbackHeaders
                         )
                     )
                     found = true
@@ -1246,7 +1447,8 @@ class PrimeVideoProvider : MainAPI() {
                 callback(
                     serverLink(
                         proxyUrl, "Primary", quality, "${quality}p",
-                        "${watch.origin}/", ExtractorLinkType.VIDEO, playbackHeaders
+                        "${watch.origin}/", null,
+                        ExtractorLinkType.VIDEO, playbackHeaders
                     )
                 )
                 found = true
@@ -1260,7 +1462,8 @@ class PrimeVideoProvider : MainAPI() {
                 callback(
                     serverLink(
                         directUrl, "Primary Direct", quality, "${quality}p",
-                        "${watch.origin}/", ExtractorLinkType.VIDEO, playbackHeaders
+                        "${watch.origin}/", null,
+                        ExtractorLinkType.VIDEO, playbackHeaders
                     )
                 )
                 found = true
@@ -1318,6 +1521,16 @@ class PrimeVideoProvider : MainAPI() {
             false
         } else {
             val contentType = response.headers["Content-Type"].orEmpty().lowercase()
+            // A server ignoring Range answers 200 with the whole file;
+            // reading .text would pull it all into memory. A large
+            // video body is proof enough without reading it.
+            val contentLength = response.headers["Content-Length"]
+                ?.toLongOrNull() ?: -1L
+            if (response.code == 200 && contentLength > 1_000_000L &&
+                !contentType.contains("text/html")
+            ) {
+                return true
+            }
             val head = try {
                 response.text.take(64)
             } catch (e: Exception) {
@@ -1354,25 +1567,21 @@ class PrimeVideoProvider : MainAPI() {
             type, id, season, episode, watch,
             includeVidrift, includeVidly, includeVidbolt, includeVumeto, includePlayApi
         )
+        // One WebView at a time, at most three servers: concurrent
+        // WebViews during playback crashed the app.
         var found = false
-        coroutineScope {
-            servers.map { (label, urls) -> async {
+        for ((label, urls) in servers.take(3)) {
             val ok = try {
-                withTimeoutOrNull(20_000L) {
+                withTimeoutOrNull(12_000L) {
                     loadWebViewServer(
                         label, urls, watch?.watchUrl ?: "$mainUrl/", callback,
-                        timeoutMs = if (label == "VidGold" || label == "HDPlay") {
-                            22_000L
-                        } else {
-                            15_000L
-                        }
+                        timeoutMs = 12_000L
                     )
                 } ?: false
             } catch (e: Exception) {
                 false
             }
             if (ok) found = true
-            } }.forEach { it.await() }
         }
         return found
     }
@@ -1553,11 +1762,14 @@ class PrimeVideoProvider : MainAPI() {
                 val playbackHeaders = playbackHeaders(captured, embedUrl)
                 val linkReferer = playbackHeaders["Referer"] ?: "$mainUrl/"
                 if (url.contains(".m3u8") || url.contains("/range/")) {
-                    val heights = try {
+                    val verified = try {
                         verifiedVariantHeights(url, linkReferer, playbackHeaders)
                     } catch (e: Exception) {
                         null
                     } ?: continue
+                    val heights = verified.heights
+                    val language = bestLanguage(verified.languages)
+                    if (languageRank(language) > 3) continue
                     val linkHeights = heights.ifEmpty { listOf(qualityFromUrl(url)) }
                     for (height in linkHeights.sortedDescending()) {
                         if (!emitted.add("$url:$height")) continue
@@ -1565,7 +1777,8 @@ class PrimeVideoProvider : MainAPI() {
                             serverLink(
                                 url, label, height,
                                 if (height == 0) "Auto" else "${height}p",
-                                linkReferer, ExtractorLinkType.M3U8, playbackHeaders
+                                linkReferer, language,
+                                ExtractorLinkType.M3U8, playbackHeaders
                             )
                         )
                         found = true
@@ -1578,7 +1791,7 @@ class PrimeVideoProvider : MainAPI() {
                         serverLink(
                             url, label, quality,
                             if (quality == 0) "Auto" else "${quality}p",
-                            linkReferer,
+                            linkReferer, null,
                             if (url.contains(".mpd")) ExtractorLinkType.DASH
                             else ExtractorLinkType.VIDEO,
                             playbackHeaders
@@ -1642,15 +1855,15 @@ class PrimeVideoProvider : MainAPI() {
         return (match.groupValues[1].ifBlank { match.groupValues[2] }).toIntOrNull() ?: 0
     }
 
-    // "CastleTV [English] | 1080p" -> "CastleTV English";
-    // "OneTouchTV | loklok" -> "OneTouchTV".
-    private fun serverLabel(stream: PlayApiStreamDto): String {
+    // "CastleTV [Hindi] | 1080p" -> ("CastleTV", "Hindi");
+    // "OneTouchTV | loklok" -> ("OneTouchTV", null).
+    private fun serverLabel(stream: PlayApiStreamDto): Pair<String, String?> {
         val rawName = stream.name?.trim().orEmpty()
         val base = rawName.substringBefore("[").substringBefore("|").trim()
             .ifBlank { stream.provider?.trim().orEmpty() }
             .ifBlank { "PlayAPI" }
-        val language = Regex("""\[([^\]]+)]""").find(rawName)?.groupValues?.get(1)?.trim()
-        return if (language.isNullOrBlank()) base else "$base $language"
+        val language = Regex("""\[([^\]]+)]""").find(rawName)?.groupValues?.get(1)
+        return base to normalizeLanguage(language)
     }
 
     private suspend fun serverLink(
@@ -1658,24 +1871,35 @@ class PrimeVideoProvider : MainAPI() {
         server: String,
         quality: Int,
         label: String,
-        referer: String
+        referer: String,
+        language: String?
     ): ExtractorLink = serverLink(
-        url, server, quality, label, referer,
+        url, server, quality, label, referer, language,
         ExtractorLinkType.M3U8, headers + ("Referer" to referer)
     )
 
+    // Name carries exactly ONE language word, first: the app derives
+    // audio language from the link name and its Hindi-first priority
+    // only works when "Hindi" is present and no other language word
+    // (checked earlier in its table, e.g. English) appears.
+    // "Hindi · CastleTV · 1080p", "Moonflix · Unknown language · 720p".
     private suspend fun serverLink(
         url: String,
         server: String,
         quality: Int,
         label: String,
         referer: String,
+        language: String?,
         type: ExtractorLinkType,
         linkHeaders: Map<String, String>
-    ): ExtractorLink =
-        newExtractorLink(
+    ): ExtractorLink {
+        val link = newExtractorLink(
             source = name,
-            name = "$name $server $label",
+            name = if (language != null) {
+                "$language · $server · $label"
+            } else {
+                "$server · Unknown language · $label"
+            },
             url = url,
             type = type
         ) {
@@ -1683,6 +1907,11 @@ class PrimeVideoProvider : MainAPI() {
             this.quality = quality
             this.headers = linkHeaders
         }
+        synchronized(linkMeta) {
+            linkMeta[link] = LinkMeta(server, language, quality)
+        }
+        return link
+    }
 
     // Returns the variant heights of a master playlist whose first
     // segment is real playable media (MPEG-TS or fMP4), an empty list
@@ -1692,12 +1921,27 @@ class PrimeVideoProvider : MainAPI() {
         masterUrl: String,
         referer: String,
         requestHeaders: Map<String, String> = headers
-    ): List<Int>? {
+    ): VerifiedMaster? {
         val master = fetchPlaylist(masterUrl, referer, requestHeaders) ?: return null
+        val languages = audioLanguagesFromMaster(master)
         val variants = parseVariants(master, masterUrl)
-        if (variants.isEmpty()) return null
+        if (variants.isEmpty()) {
+            // Media playlist served directly (no variants): playable if
+            // its first segment is real media.
+            val firstLine = master.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                ?: return null
+            return if (firstSegmentPlayable(
+                    resolveUrl(masterUrl, firstLine), 0, referer, requestHeaders
+                )
+            ) VerifiedMaster(emptyList(), languages) else null
+        }
         if (variants.none { it.second.contains(".m3u8") }) {
-            return if (variants.take(3).any { firstSegmentPlayable(it.second, 0, referer, requestHeaders) }) emptyList() else null
+            return if (variants.take(3).any {
+                    firstSegmentPlayable(it.second, 0, referer, requestHeaders)
+                }
+            ) VerifiedMaster(emptyList(), languages) else null
         }
         val heights = variants.mapNotNull { it.first }.distinct()
         val sorted = variants.sortedByDescending { it.first ?: 0 }
@@ -1717,7 +1961,7 @@ class PrimeVideoProvider : MainAPI() {
                 anyPlayable = true
             }
         }
-        return if (anyPlayable) heights else null
+        return if (anyPlayable) VerifiedMaster(heights, languages) else null
     }
 
     private suspend fun fetchPlaylist(
@@ -1725,12 +1969,18 @@ class PrimeVideoProvider : MainAPI() {
         referer: String,
         requestHeaders: Map<String, String> = headers
     ): String? = try {
-        val text = app.get(
+        val response = app.get(
             url,
             headers = if (referer.isBlank()) requestHeaders else requestHeaders + ("Referer" to referer),
             timeout = 6
-        ).text
-        if (text.contains("#EXTM3U")) text else null
+        )
+        val contentLength = response.headers["Content-Length"]?.toLongOrNull() ?: -1L
+        if (contentLength > 3_000_000L) {
+            null
+        } else {
+            val text = response.text
+            if (text.contains("#EXTM3U")) text else null
+        }
     } catch (e: Exception) {
         null
     }
@@ -1746,13 +1996,24 @@ class PrimeVideoProvider : MainAPI() {
         requestHeaders: Map<String, String> = headers
     ): Boolean {
         val head = try {
-            app.get(
+            val response = app.get(
                 url,
                 headers = requestHeaders +
                     (if (referer.isBlank()) emptyMap() else mapOf("Referer" to referer)) +
                     ("Range" to "bytes=0-4095"),
                 timeout = 10
-            ).text
+            )
+            // Range ignored + huge body: do not read it into memory;
+            // a large non-HTML body is a real segment.
+            val contentLength = response.headers["Content-Length"]
+                ?.toLongOrNull() ?: -1L
+            if (response.code == 200 && contentLength > 1_000_000L &&
+                !response.headers["Content-Type"].orEmpty()
+                    .contains("text/html", ignoreCase = true)
+            ) {
+                return true
+            }
+            response.text
         } catch (e: Exception) {
             return true
         }
