@@ -297,7 +297,7 @@ class OTTBlastProvider : MainAPI() {
         return found
     }
 
-    private fun moonflixLink(url: String, quality: Int, label: String): ExtractorLink =
+    private suspend fun moonflixLink(url: String, quality: Int, label: String): ExtractorLink =
         newExtractorLink(
             source = name,
             name = "$name Moonflix $label",
