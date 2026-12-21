@@ -1,0 +1,212 @@
+[
+    {
+        "iconUrl": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/main/archive/notes/misc/assets/i01.png",
+        "fileHash": "sha256-1da72e006db07e84476e3cbfb6ac1b8cf145c574a629ad07e9c0ddc92e2086a3",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 156738,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a01",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a01.cs3",
+        "name": "Zayn Play"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=netflix.com&sz=256",
+        "fileHash": "sha256-0164ed6ba0fb6cb377f5c437b09c2b2cdb753585298f35ea7175131fc004517c",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157528,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a02",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a02.cs3",
+        "name": "Netflix"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=primevideo.com&sz=256",
+        "fileHash": "sha256-67e78c2ec49559b880f1919901c4594fdb3bcda69982c388ea093f7ccfea93ab",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157669,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a03",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a03.cs3",
+        "name": "Prime Video"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=hotstar.com&sz=256",
+        "fileHash": "sha256-692991e8353f5f67ece90421dd78462f89145c8c5fc739a9ac36853f2fa51a5a",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157623,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a04",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a04.cs3",
+        "name": "JioHotstar"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=sonyliv.com&sz=256",
+        "fileHash": "sha256-2240db9e933883378c0457a3e8fb0c1decb7fa08d3bca88971915abd57744845",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157542,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a05",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a05.cs3",
+        "name": "SonyLIV"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=zee5.com&sz=256",
+        "fileHash": "sha256-7e5c5a197dc9b97bab44d8fc3678c3c5f2000acc024e104f13904d567f853d4c",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157449,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a06",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a06.cs3",
+        "name": "Zee5"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=mxplayer.in&sz=256",
+        "fileHash": "sha256-a0174d5953c8b2ca21a36242379b73e6a0fef75fc0250ead2c0f07c149dcb6e8",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157583,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a07",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a07.cs3",
+        "name": "MX Player"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=tv.apple.com&sz=256",
+        "fileHash": "sha256-21ca24915dd9b179317b308c883fce6586a76709623a5a7c8baae143d1095c2d",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157503,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a08",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a08.cs3",
+        "name": "Apple TV+"
+    },
+    {
+        "iconUrl": "https://www.google.com/s2/favicons?domain=crunchyroll.com&sz=256",
+        "fileHash": "sha256-a0dfd3fac7d6941f8eee87bc421865db14a60b014bf434ecb18cbb3d23342e09",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 157488,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a09",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a09.cs3",
+        "name": "Crunchyroll"
+    },
+    {
+        "iconUrl": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/main/archive/notes/misc/assets/i10.png",
+        "fileHash": "sha256-6dbc679bc2736e76b2132a0194affa0538071ff5556e91d392e54e6868610ade",
+        "apiVersion": 1,
+        "repositoryUrl": "https://github.com/TheSMandal/quiet-notes-4821",
+        "fileSize": 156529,
+        "status": 1,
+        "language": "hi",
+        "authors": [
+            "Archive"
+        ],
+        "tvTypes": [
+            "Movie",
+            "TvSeries"
+        ],
+        "version": 5,
+        "internalName": "a10",
+        "description": "Movies and series with categories, search, details and episodes.",
+        "url": "https://raw.githubusercontent.com/TheSMandal/quiet-notes-4821/builds/a10.cs3",
+        "name": "Kids"
+    }
+]
