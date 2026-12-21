@@ -697,7 +697,7 @@ class JioHotstarProvider : MainAPI() {
         val seenUrls = java.util.Collections.synchronizedSet(mutableSetOf<String>())
         val objectRegex = Regex("""\{[^{}]*"url"\s*:\s*"[^"]+"[^{}]*\}""")
         fun field(obj: String, name: String): String? =
-            Regex("\"" + name + "\"\s*:\s*\"([^\"]*)\"").find(obj)?.groupValues?.get(1)
+            Regex("\"" + name + "\"\\s*:\\s*\"([^\"]*)\"").find(obj)?.groupValues?.get(1)
         val streams = mutableListOf<Triple<String, String, String>>()
         for (json in payloads) {
             if (json.isNullOrBlank()) continue
