@@ -13,7 +13,8 @@ One CloudStream / Zayn Play provider with all OTT sections inside:
 - Kids (Movies and Series)
 
 Includes search, title details with cast and recommendations, seasons and
-episodes, multi-quality streams and subtitles where the source provides them.
+episodes, and Moonflix multi-quality streams (every available quality,
+verified playable before it is shown).
 
 ## Add it to the app
 
@@ -30,6 +31,14 @@ Pushing to `main` runs GitHub Actions, which builds the plugin with
 to the `builds` branch.
 
 ## What's new
+
+- v6: Moonflix is now the only server; no other server is searched, so
+  servers load faster. Every available Moonflix quality (480p/720p/1080p
+  and others the source provides) is listed separately with its real
+  quality label. Sources whose signed links have already expired are no
+  longer shown as broken links. Subtitles from the old primary server
+  are removed with it; subtitle tracks inside the Moonflix stream
+  remain available in the player where the source provides them.
 
 - v5: Back to one single OTT BLAST provider with all sections inside,
   replacing the 9 separate providers. Playback is unchanged from v4:
