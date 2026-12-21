@@ -1,4 +1,4 @@
-package com.ottblast.jiohotstar
+package com.ottblast
 
 import com.fasterxml.jackson.annotation.JsonProperty
 import com.lagradost.cloudstream3.Actor
@@ -32,9 +32,9 @@ import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URLEncoder
 
-class JioHotstarProvider : MainAPI() {
+class OTTBlastProvider : MainAPI() {
     override var mainUrl = "https://net78.cc"
-    override var name = "JioHotstar"
+    override var name = "OTT BLAST"
     override var lang = "en"
     override val hasMainPage = true
     override val hasQuickSearch = true
@@ -49,12 +49,23 @@ class JioHotstarProvider : MainAPI() {
     // (See All) always continues the same feed. Platform strings must match
     // the API exactly: a wrong platform silently returns unfiltered results.
     override val mainPage = mainPageOf(
-        "platform=JioHotstar&type=movie&sort=popularity" to "Popular Movies",
-        "platform=JioHotstar&type=tv&sort=popularity" to "Popular Series",
-        "platform=JioHotstar&type=movie&sort=release" to "Latest Movies",
-        "platform=JioHotstar&type=tv&sort=release" to "Latest Series",
-        "platform=JioHotstar&type=movie&sort=rating" to "Top Rated Movies",
-        "platform=JioHotstar&type=tv&sort=rating" to "Top Rated Series"
+        "trending" to "Trending",
+        "type=movie&sort=release" to "Latest Release Movies",
+        "type=tv&sort=release" to "Latest Release Series",
+        "platform=Netflix&type=movie&sort=popularity" to "Netflix Movies",
+        "platform=Netflix&type=tv&sort=popularity" to "Netflix Series",
+        "platform=PrimeVideo&type=movie&sort=popularity" to "Prime Video Movies",
+        "platform=PrimeVideo&type=tv&sort=popularity" to "Prime Video Series",
+        "platform=JioHotstar&type=movie&sort=popularity" to "JioHotstar Movies",
+        "platform=JioHotstar&type=tv&sort=popularity" to "JioHotstar Series",
+        "platform=SonyLIV&type=movie&sort=popularity" to "SonyLIV Movies",
+        "platform=SonyLIV&type=tv&sort=popularity" to "SonyLIV Series",
+        "platform=Crunchyroll&type=tv&sort=popularity" to "Crunchyroll Series",
+        "platform=Crunchyroll&type=movie&sort=popularity" to "Crunchyroll Movies",
+        "platform=MX&type=movie&sort=popularity" to "MX Player Movies",
+        "platform=MX&type=tv&sort=popularity" to "MX Player Series",
+        "type=movie&genre=10751&sort=popularity" to "Kids Movies",
+        "type=tv&genre=10751&sort=popularity" to "Kids Series"
     )
 
     override suspend fun getMainPage(page: Int, request: MainPageRequest): HomePageResponse {
