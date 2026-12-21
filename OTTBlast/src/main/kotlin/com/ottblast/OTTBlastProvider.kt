@@ -23,12 +23,10 @@ import com.lagradost.cloudstream3.newHomePageResponse
 import com.lagradost.cloudstream3.newMovieLoadResponse
 import com.lagradost.cloudstream3.newMovieSearchResponse
 import com.lagradost.cloudstream3.newSearchResponseList
-import com.lagradost.cloudstream3.newSubtitleFile
 import com.lagradost.cloudstream3.newTvSeriesLoadResponse
 import com.lagradost.cloudstream3.newTvSeriesSearchResponse
 import com.lagradost.cloudstream3.utils.ExtractorLink
 import com.lagradost.cloudstream3.utils.ExtractorLinkType
-import com.lagradost.cloudstream3.utils.Qualities
 import com.lagradost.cloudstream3.utils.newExtractorLink
 import java.net.URLEncoder
 
@@ -189,6 +187,22 @@ class OTTBlastProvider : MainAPI() {
         }
     }
 
+    // Moonflix is the ONLY server (Samim's order 2026-12-21): no other
+    // server is searched or emitted, so loading is a single API call
+    // plus a quick reachability check of each returned source.
+    //
+    // Why the check: the Moonflix API serves cached sources whose signed
+    // URLs are often already expired (measured 2026-12-21: vidbolt
+    // "invalid or expired" 401, hakunaymatata CloudFront 403, PNG-wrapped
+    // segments ExoPlayer cannot play). Emitting those showed broken
+    // links on the phone, including "Moonflix 400p" — the old code put
+    // Qualities.Unknown.value (400) in the link name for "Auto" sources.
+    // Now every emitted link is a master playlist verified reachable
+    // with a playable first segment, labelled with its real variant
+    // heights (480p/720p/1080p...) so every quality can be chosen. The
+    // master URL is emitted once per height: the app caps adaptive
+    // selection at the picked link's height, and the master's separate
+    // audio renditions (Hindi/English/...) stay intact.
     override suspend fun loadLinks(
         data: String,
         isCasting: Boolean,
@@ -200,242 +214,9 @@ class OTTBlastProvider : MainAPI() {
         val id = parts.getOrNull(1) ?: return false
         val season = parts.getOrNull(2)
         val episode = parts.getOrNull(3)
-
-        var found = false
-
-        // Moonflix (site server "Hindi · Multi-audio") first: its HLS
-        // playlist and segment bytes are proven reachable from a
-        // non-browser client, unlike the primary CDN route below.
-        found = loadMoonflixLinks(type, id, season, episode, callback) || found
-        found = loadPlayApiLinks(type, id, season, episode, callback) || found
-
-        val watchUrl = buildString {
-            append("$mainUrl/watch-tmdb/$id?type=$type")
-            if (season != null) append("&se=$season")
-            if (episode != null) append("&ep=$episode")
-        }
-        val html = try {
-            app.get(watchUrl, headers = headers).text
-        } catch (e: Exception) {
-            return found
-        }
-        val et = Regex("""data-et="([^"]+)"""").find(html)?.groupValues?.get(1)
-            ?: return found
-        val px = Regex("""data-px="([^"]+)"""").find(html)?.groupValues?.get(1)
-            ?.replace("&amp;", "&")
-        val proxyBase = Regex("""data-proxy-base="([^"]+)"""").find(html)
-            ?.groupValues?.get(1)?.replace("&amp;", "&")
-
-        val embedUrl = buildString {
-            append("$mainUrl/api/embed-tmdb/$id?type=$type")
-            if (season != null) append("&se=$season")
-            if (episode != null) append("&ep=$episode")
-            append("&et=").append(URLEncoder.encode(et, "UTF-8"))
-        }
-        val embed = try {
-            app.get(
-                embedUrl,
-                headers = headers + ("Referer" to watchUrl)
-            ).parsed<EmbedResponse>()
-        } catch (e: Exception) {
-            return found
-        }
-        if (embed.ok != true) return found
-
-        val streams = embed.streams.orEmpty()
-            .filter { !it.url.isNullOrBlank() }
-            .sortedByDescending { it.resolution ?: 0 }
-
-        // Playback URL exactly as the site's own player builds it: when
-        // data-proxy-base is an absolute worker URL, the stream goes
-        // straight to that worker signed with the embed response exp/sig
-        // (data-px is NOT a valid worker signature). Only a relative
-        // proxy base uses data-px for hakunaymatata hosts.
-        fun proxiedUrl(streamUrl: String): String? {
-            val base = proxyBase?.takeIf { it.isNotBlank() } ?: "/api/proxy/video"
-            val absolute = base.startsWith("http://") || base.startsWith("https://")
-            val separator = if (absolute) "/?" else "?"
-            val root = if (absolute) base.trimEnd('/') else "$mainUrl$base"
-            val url = "$root$separator" + "url=" + URLEncoder.encode(streamUrl, "UTF-8")
-            return when {
-                !absolute && !px.isNullOrBlank() &&
-                    streamUrl.contains("hakunaymatata.com", ignoreCase = true) -> url + px
-                !embed.sig.isNullOrBlank() && embed.exp != null ->
-                    url + "&exp=${embed.exp}&sig=" + URLEncoder.encode(embed.sig, "UTF-8")
-                else -> null
-            }
-        }
-
-        for (stream in streams) {
-            val quality = stream.resolution ?: Qualities.Unknown.value
-            val proxied = proxiedUrl(stream.url!!) ?: continue
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name ${quality}p",
-                    url = proxied,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.quality = quality
-                    this.headers = headers
-                }
-            )
-            found = true
-        }
-        if (streams.isEmpty() && !embed.mp4.isNullOrBlank()) {
-            val quality = embed.resolution?.toIntOrNull() ?: Qualities.Unknown.value
-            val proxied = proxiedUrl(embed.mp4)
-            if (proxied != null) {
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = "$name ${quality}p",
-                        url = proxied,
-                        type = ExtractorLinkType.VIDEO
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.quality = quality
-                        this.headers = headers
-                    }
-                )
-                found = true
-            }
-        }
-        embed.m3u8?.takeIf { it.isNotBlank() }?.let { m3u8 ->
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name HLS",
-                    url = m3u8,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.headers = headers
-                }
-            )
-            found = true
-        }
-        embed.dashUrl?.takeIf { it.isNotBlank() }?.let { dash ->
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name DASH",
-                    url = dash,
-                    type = ExtractorLinkType.DASH
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.headers = headers
-                }
-            )
-            found = true
-        }
-        // Direct signed MP4 last: the embed response itself reports
-        // direct=false / mode=proxy, and the site only probes direct as a
-        // fallback when the proxy route is rejected.
-        for (stream in streams) {
-            val quality = stream.resolution ?: Qualities.Unknown.value
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name Direct ${quality}p",
-                    url = stream.url!!,
-                    type = ExtractorLinkType.VIDEO
-                ) {
-                    this.referer = "$mainUrl/"
-                    this.quality = quality
-                    this.headers = mapOf(
-                        "User-Agent" to (headers["User-Agent"] ?: "")
-                    )
-                }
-            )
-            found = true
-        }
-
-        for (caption in embed.captions.orEmpty()) {
-            val captionUrl = caption.url ?: continue
-            val absolute = if (captionUrl.startsWith("http")) captionUrl
-            else "$mainUrl$captionUrl"
-            subtitleCallback(
-                newSubtitleFile(caption.name ?: caption.lang ?: "Subtitle", absolute)
-            )
-        }
-        return found
+        return loadMoonflixLinks(type, id, season, episode, callback)
     }
 
-    // PlayAPI (site server "Backup") stream API, as used by its own
-    // player JS. Only CastleTV HLS streams are emitted: playlist and
-    // segment bytes were proven reachable from a non-browser client with
-    // the exact headers the app player sends. Other returned providers
-    // were not proven (HubCloud drive pages, DahmerMovies 403,
-    // StreamFlix closed, Vidlink info pages), so they are not emitted as
-    // fake servers.
-    // Worker API only. The main API endpoint was tried first in v3, but
-    // its cold calls can hang for a very long time in this sequential
-    // stage after Moonflix, which coincided with Moonflix playback
-    // stopping on the test phone. Reverted to the v2 worker-only call so
-    // Moonflix stays independent of that stage.
-    private suspend fun loadPlayApiLinks(
-        type: String,
-        id: String,
-        season: String?,
-        episode: String?,
-        callback: (ExtractorLink) -> Unit
-    ): Boolean {
-        val apiType = if (type == "tv") "series" else "movie"
-        val path = buildString {
-            append("/api/streams/$apiType/$id")
-            if (type == "tv") append("?season=${season ?: "1"}&episode=${episode ?: "1"}")
-        }
-        var found = false
-        val seen = mutableSetOf<String>()
-        for (base in listOf(
-            "https://tmdb-embed-api.stayawayx.workers.dev"
-        )) {
-            if (found) break
-            val response = try {
-                app.get(base + path, headers = headers).parsed<PlayApiResponse>()
-            } catch (e: Exception) {
-                continue
-            }
-            if (response.success != true) continue
-            for (stream in response.streams.orEmpty()) {
-                if (stream.provider != "CastleTV") continue
-                val url = stream.url?.takeIf { it.contains(".m3u8") } ?: continue
-                if (!seen.add(url)) continue
-                val quality = Regex("""/(\d{3,4})/[^/]*\.m3u8""").find(url)
-                    ?.groupValues?.get(1)?.toIntOrNull()
-                    ?: stream.quality?.filter { it.isDigit() }?.toIntOrNull()
-                    ?: Qualities.Unknown.value
-                val language = Regex("""\[(\w+)]""").find(stream.name.orEmpty())
-                    ?.groupValues?.get(1)
-                val label = listOfNotNull(
-                    "$name PlayAPI CastleTV",
-                    language,
-                    if (quality > 0) "${quality}p" else null
-                ).joinToString(" ")
-                callback(
-                    newExtractorLink(
-                        source = name,
-                        name = label,
-                        url = url,
-                        type = ExtractorLinkType.M3U8
-                    ) {
-                        this.referer = "$mainUrl/"
-                        this.quality = quality
-                        this.headers = headers
-                    }
-                )
-                found = true
-            }
-        }
-        return found
-    }
-
-    // Moonflix embed (player.moonflix.website) stream API, as used by its
-    // own player JS: GET {api}/api/stream?tmdb={id}[&type=movie|&s=&e=]
-    // returns HLS sources. Only the main API is used; the player's backup
-    // API is suspended (HTTP 503), so it is not emitted.
     private suspend fun loadMoonflixLinks(
         type: String,
         id: String,
@@ -451,39 +232,188 @@ class OTTBlastProvider : MainAPI() {
                 append("&type=movie")
             }
         }
-        val response = try {
-            app.get(
-                apiUrl,
-                headers = headers + mapOf(
-                    "Referer" to "https://player.moonflix.website/",
-                    "Origin" to "https://player.moonflix.website"
-                )
-            ).parsed<MoonflixResponse>()
-        } catch (e: Exception) {
-            return false
+        // One bounded retry on a network/parse failure only; an explicit
+        // available=false answer is final (retrying never refreshed it
+        // in live tests).
+        var response: MoonflixResponse? = null
+        for (attempt in 0..1) {
+            response = try {
+                app.get(
+                    apiUrl,
+                    headers = headers + mapOf(
+                        "Referer" to "https://player.moonflix.website/",
+                        "Origin" to "https://player.moonflix.website"
+                    ),
+                    timeout = 15
+                ).parsed<MoonflixResponse>()
+            } catch (e: Exception) {
+                null
+            }
+            if (response != null) break
         }
-        if (response.available == false) return false
-        var found = false
-        for (source in response.sources.orEmpty()) {
-            val url = source.url?.takeIf { it.isNotBlank() } ?: continue
-            val quality = source.quality
-                ?.filter { it.isDigit() }?.toIntOrNull() ?: Qualities.Unknown.value
-            callback(
-                newExtractorLink(
-                    source = name,
-                    name = "$name Moonflix ${quality}p",
-                    url = url,
-                    type = ExtractorLinkType.M3U8
-                ) {
-                    this.referer = "https://embed.filmu.in/"
-                    this.quality = quality
-                    this.headers = headers + ("Referer" to "https://embed.filmu.in/")
-                }
+        if (response == null || response.available == false) return false
+
+        // The player JS also accepts a top-level m3u8_path + _base
+        // source when sources[] is empty.
+        val allSources = response.sources.orEmpty().toMutableList()
+        if (allSources.none { !it.url.isNullOrBlank() } &&
+            !response.m3u8Path.isNullOrBlank() && !response.base.isNullOrBlank()
+        ) {
+            allSources.add(
+                MoonflixSourceDto(
+                    url = resolveUrl(response.base.trimEnd('/') + "/", response.m3u8Path),
+                    quality = null
+                )
             )
-            found = true
+        }
+
+        val emittedHeights = mutableSetOf<Int>()
+        var found = false
+        val seenUrls = mutableSetOf<String>()
+        for (source in allSources) {
+            val url = source.url?.takeIf { it.isNotBlank() } ?: continue
+            if (!seenUrls.add(url)) continue
+            val heights = verifiedVariantHeights(url) ?: continue
+            val apiQuality = when {
+                source.quality.equals("4K", ignoreCase = true) -> 2160
+                else -> source.quality?.filter { it.isDigit() }?.toIntOrNull()
+            }
+            val linkHeights = heights.ifEmpty { listOfNotNull(apiQuality) }
+            if (linkHeights.isEmpty()) {
+                // Playable master without RESOLUTION tags and an "Auto"
+                // API label: emit once as Auto, never as a fake height.
+                if (emittedHeights.add(0)) {
+                    callback(moonflixLink(url, 0, "Auto"))
+                    found = true
+                }
+                continue
+            }
+            for (height in linkHeights.sortedDescending()) {
+                if (!emittedHeights.add(height)) continue
+                callback(moonflixLink(url, height, "${height}p"))
+                found = true
+            }
         }
         return found
     }
+
+    private fun moonflixLink(url: String, quality: Int, label: String): ExtractorLink =
+        newExtractorLink(
+            source = name,
+            name = "$name Moonflix $label",
+            url = url,
+            type = ExtractorLinkType.M3U8
+        ) {
+            this.referer = "https://embed.filmu.in/"
+            this.quality = quality
+            this.headers = headers + ("Referer" to "https://embed.filmu.in/")
+        }
+
+    // Returns the variant heights of a master playlist whose first
+    // segment is real playable media (MPEG-TS or fMP4), an empty list
+    // for a playable playlist without RESOLUTION tags, or null when the
+    // source is dead (expired signature, PNG-wrapped segments, ...).
+    private suspend fun verifiedVariantHeights(masterUrl: String): List<Int>? {
+        val master = fetchPlaylist(masterUrl) ?: return null
+        val variants = parseVariants(master, masterUrl)
+        if (variants.isEmpty()) return null
+        // Direct media playlist (segments, no variants).
+        if (variants.none { it.second.contains(".m3u8") }) {
+            return if (firstSegmentPlayable(variants.first().second, 0)) emptyList() else null
+        }
+        val heights = mutableListOf<Int>()
+        var anyPlayable = false
+        for ((height, variantUrl) in variants) {
+            if (!variantUrl.contains(".m3u8")) {
+                if (firstSegmentPlayable(variantUrl, 0)) {
+                    anyPlayable = true
+                    height?.let { heights.add(it) }
+                }
+                continue
+            }
+            val variantText = fetchPlaylist(variantUrl) ?: continue
+            val firstLine = variantText.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                ?: continue
+            val playable = firstSegmentPlayable(resolveUrl(variantUrl, firstLine), 0)
+            if (playable) {
+                anyPlayable = true
+                height?.let { heights.add(it) }
+            }
+        }
+        return if (anyPlayable) heights.distinct() else null
+    }
+
+    private suspend fun fetchPlaylist(url: String): String? = try {
+        val text = app.get(
+            url,
+            headers = headers + ("Referer" to "https://embed.filmu.in/"),
+            timeout = 10
+        ).text
+        if (text.contains("#EXTM3U")) text else null
+    } catch (e: Exception) {
+        null
+    }
+
+    // First-segment byte check: MPEG-TS sync byte or fMP4 box. A PNG
+    // header means obfuscated segments ExoPlayer cannot play. Nested
+    // playlists (vidbolt style, no .m3u8 in the path) are followed one
+    // level. A check that itself fails (network) does not block the link.
+    private suspend fun firstSegmentPlayable(url: String, depth: Int): Boolean {
+        val head = try {
+            app.get(
+                url,
+                headers = headers + mapOf(
+                    "Referer" to "https://embed.filmu.in/",
+                    "Range" to "bytes=0-4095"
+                ),
+                timeout = 10
+            ).text
+        } catch (e: Exception) {
+            return true
+        }
+        if (head.isEmpty()) return false
+        if (head.contains("#EXTM3U")) {
+            if (depth >= 2) return false
+            val playlist = fetchPlaylist(url) ?: return false
+            val segLine = playlist.lineSequence()
+                .map { it.trim() }
+                .firstOrNull { it.isNotEmpty() && !it.startsWith("#") }
+                ?: return false
+            return firstSegmentPlayable(resolveUrl(url, segLine), depth + 1)
+        }
+        if (head.startsWith("G")) return true
+        val prefix = head.take(64)
+        return prefix.contains("styp") || prefix.contains("ftyp") ||
+            prefix.contains("moof")
+    }
+
+    private fun parseVariants(
+        playlist: String,
+        baseUrl: String
+    ): List<Pair<Int?, String>> {
+        val variants = mutableListOf<Pair<Int?, String>>()
+        var pendingHeight: Int? = null
+        for (rawLine in playlist.lineSequence()) {
+            val line = rawLine.trim()
+            if (line.startsWith("#EXT-X-STREAM-INF")) {
+                pendingHeight = Regex("""RESOLUTION=\d+x(\d+)""")
+                    .find(line)?.groupValues?.get(1)?.toIntOrNull()
+            } else if (line.isNotEmpty() && !line.startsWith("#")) {
+                variants.add(pendingHeight to resolveUrl(baseUrl, line))
+                pendingHeight = null
+            }
+        }
+        return variants
+    }
+
+    private fun resolveUrl(base: String, relative: String): String = try {
+        java.net.URI(base).resolve(relative).toString()
+    } catch (e: Exception) {
+        relative
+    }
+
     private fun ItemDto.toSearchResponse(): SearchResponse? {
         val itemId = tmdbId?.takeIf { it > 0 } ?: return null
         val itemTitle = title?.takeIf { it.isNotBlank() } ?: return null
@@ -612,30 +542,8 @@ class OTTBlastProvider : MainAPI() {
         @JsonProperty("episodes") val episodes: List<EpisodeDto>? = null
     )
 
-    data class StreamDto(
-        @JsonProperty("url") val url: String? = null,
-        @JsonProperty("resolution") val resolution: Int? = null,
-        @JsonProperty("size") val size: Long? = null
-    )
 
-    data class CaptionDto(
-        @JsonProperty("lang") val lang: String? = null,
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("url") val url: String? = null
-    )
 
-    data class EmbedResponse(
-        @JsonProperty("ok") val ok: Boolean? = null,
-        @JsonProperty("mode") val mode: String? = null,
-        @JsonProperty("mp4") val mp4: String? = null,
-        @JsonProperty("m3u8") val m3u8: String? = null,
-        @JsonProperty("dashUrl") val dashUrl: String? = null,
-        @JsonProperty("resolution") val resolution: String? = null,
-        @JsonProperty("streams") val streams: List<StreamDto>? = null,
-        @JsonProperty("captions") val captions: List<CaptionDto>? = null,
-        @JsonProperty("exp") val exp: Long? = null,
-        @JsonProperty("sig") val sig: String? = null
-    )
 
     data class MoonflixSourceDto(
         @JsonProperty("url") val url: String? = null,
@@ -644,18 +552,10 @@ class OTTBlastProvider : MainAPI() {
 
     data class MoonflixResponse(
         @JsonProperty("available") val available: Boolean? = null,
-        @JsonProperty("sources") val sources: List<MoonflixSourceDto>? = null
+        @JsonProperty("sources") val sources: List<MoonflixSourceDto>? = null,
+        @JsonProperty("m3u8_path") val m3u8Path: String? = null,
+        @JsonProperty("_base") val base: String? = null
     )
 
-    data class PlayApiStreamDto(
-        @JsonProperty("name") val name: String? = null,
-        @JsonProperty("url") val url: String? = null,
-        @JsonProperty("quality") val quality: String? = null,
-        @JsonProperty("provider") val provider: String? = null
-    )
 
-    data class PlayApiResponse(
-        @JsonProperty("success") val success: Boolean? = null,
-        @JsonProperty("streams") val streams: List<PlayApiStreamDto>? = null
-    )
 }
