@@ -136,8 +136,29 @@ class KidsProvider : MainAPI() {
                     "$mainUrl/api/catalog/curated/trending",
                     headers = headers
                 ).parsed<CuratedResponse>()
-                curated.rails.orEmpty().forEach { rail ->
-                    val items = filterItemsByLanguage(rail.items.orEmpty())
+                // Website arrangement: headline rails first, then
+                // Bollywood / Hollywood / South Indian Hits, then
+                // genre rails. "Indian Originals" is aoneroom-direct
+                // (negative ids, CAM copies, no TMDB playback route)
+                // and "Coming Soon" is unreleased: both excluded
+                // honestly instead of shown broken.
+                val order = listOf(
+                    "Top 10 Today", "Trending Now", "Latest Release",
+                    "Hot New Releases", "Bollywood", "Hollywood",
+                    "South Indian Hits", "Action Movies", "Drama Series",
+                    "Comedy", "Thrillers", "Sci-Fi", "Romance", "Horror",
+                    "Animation & Family"
+                )
+                val rails = curated.rails.orEmpty()
+                    .filter { it.title in order }
+                    .sortedBy { order.indexOf(it.title) }
+                for (rail in rails) {
+                    val clean = rail.items.orEmpty().filter { item ->
+                        (item.tmdbId ?: 0) > 0 &&
+                            item.source != "aoneroom-direct" &&
+                            !(item.title?.contains("[CAM]", ignoreCase = true) ?: false)
+                    }
+                    val items = filterItemsByLanguage(clean)
                         .mapNotNull { it.toSearchResponse() }
                     if (items.isNotEmpty()) {
                         lists += HomePageList(rail.title ?: "Trending", items)
@@ -145,6 +166,58 @@ class KidsProvider : MainAPI() {
                 }
             }
             return newHomePageResponse(lists, false)
+        }
+        if (request.data.startsWith("curated-rail:")) {
+            if (page > 1) return newHomePageResponse(request, emptyList(), false)
+            // Curated website rails scoped to THIS platform by proven
+            // membership checks (Latest Bollywood on Netflix, Latest
+            // Indian Films on Prime Video, anime picks on
+            // Crunchyroll): a title shows only if it truly belongs
+            // to this provider and passes the language rule.
+            val sourceRails = when (request.data) {
+                "curated-rail:bollywood", "curated-rail:indian" ->
+                    listOf("Bollywood", "South Indian Hits")
+                else -> listOf("Animation & Family")
+            }
+            val items = try {
+                val curated = app.get(
+                    "$mainUrl/api/catalog/curated/trending",
+                    headers = headers
+                ).parsed<CuratedResponse>()
+                val candidates = curated.rails.orEmpty()
+                    .filter { it.title in sourceRails }
+                    .flatMap { it.items.orEmpty() }
+                    .filter { (it.tmdbId ?: 0) > 0 && it.source != "aoneroom-direct" }
+                    .distinctBy { "${it.type}:${it.tmdbId}" }
+                withTimeoutOrNull(20_000L) {
+                    coroutineScope {
+                        candidates.chunked(4).flatMap { chunk ->
+                            chunk.map { item ->
+                                async {
+                                    val id = item.tmdbId ?: return@async null
+                                    val type = if (item.type == "tv") "tv" else "movie"
+                                    val details = titleDetails(type, id)
+                                        ?: return@async null
+                                    if (!languagePasses(details)) {
+                                        return@async null
+                                    }
+                                    if (!belongsToProvider(item, details)) {
+                                        return@async null
+                                    }
+                                    item
+                                }
+                            }.map { it.await() }
+                        }.filterNotNull()
+                    }
+                }.orEmpty()
+            } catch (e: Exception) {
+                emptyList()
+            }
+            return newHomePageResponse(
+                request,
+                items.mapNotNull { it.toSearchResponse() },
+                false
+            )
         }
         val discover = app.get(
             "$mainUrl/api/catalog/discover?${request.data}&page=$page",
@@ -2248,7 +2321,8 @@ class KidsProvider : MainAPI() {
         @JsonProperty("backdrop") val backdrop: String? = null,
         @JsonProperty("rating") val rating: Double? = null,
         @JsonProperty("overview") val overview: String? = null,
-        @JsonProperty("variants") val variants: List<VariantDto>? = null
+        @JsonProperty("variants") val variants: List<VariantDto>? = null,
+        @JsonProperty("source") val source: String? = null
     )
 
     data class VariantDto(
