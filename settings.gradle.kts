@@ -1,4 +1,4 @@
-rootProject.name = "OTTBlastPlugins"
+rootProject.name = "BlastPlugins"
 
 val disabled = listOf<String>()
 

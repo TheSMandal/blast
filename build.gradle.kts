@@ -35,11 +35,11 @@ subprojects {
     apply(plugin = "com.lagradost.cloudstream3.gradle")
 
     cloudstream {
-        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "TheSMandal/ott-blast")
+        setRepo(System.getenv("GITHUB_REPOSITORY") ?: "TheSMandal/blast")
     }
 
     android {
-        namespace = "com.ottblast"
+        namespace = "com.blast"
 
         defaultConfig {
             minSdk = 21
