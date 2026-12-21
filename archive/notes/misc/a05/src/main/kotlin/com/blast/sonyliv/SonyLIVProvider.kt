@@ -692,71 +692,83 @@ class SonyLIVProvider : MainAPI() {
         } catch (e: Exception) {
             emptyList()
         }
-        var found = false
-        val seenUrls = mutableSetOf<String>()
-        val streamRegex = Regex(
-            """"url":"([^"]+)","type":"([^"]+)","quality":"([^"]*)","label":"([^"]*)""""
-        )
+        val foundRef = java.util.concurrent.atomic.AtomicBoolean(false)
+        val seenUrls = java.util.Collections.synchronizedSet(mutableSetOf<String>())
+        val objectRegex = Regex("""\{[^{}]*"url"\s*:\s*"[^"]+"[^{}]*\}""")
+        fun field(obj: String, name: String): String? =
+            Regex("\"" + name + "\"\s*:\s*\"([^\"]*)\"").find(obj)?.groupValues?.get(1)
+        val streams = mutableListOf<Triple<String, String, String>>()
         for (json in payloads) {
             if (json.isNullOrBlank()) continue
-            for (match in streamRegex.findAll(json)) {
-                val url = match.groupValues[1].replace("\\/", "/")
-                val streamType = match.groupValues[2].lowercase()
-                val qualityLabel = match.groupValues[3]
-                val label = match.groupValues[4]
+            for (match in objectRegex.findAll(json)) {
+                val obj = match.value
+                val url = field(obj, "url")?.replace("\\/", "/") ?: continue
                 if (!seenUrls.add(url)) continue
-                val quality = when {
-                    qualityLabel.equals("4K", ignoreCase = true) -> 2160
-                    else -> qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 0
-                }
-                val displayLabel = when {
-                    quality == 2160 -> "2160p"
-                    quality > 0 -> "${quality}p"
-                    else -> "Auto"
-                }
-                val server = "Vidly " + label
-                    .replace(Regex("""\s*·.*$"""), "")
-                    .replace(Regex("""\s+4K$"""), "")
-                    .trim()
-                    .ifBlank { "Vidly" }
-                // Try vidly referer first, then no referer; emit only
-                // the variant that verifies.
-                for (referer in listOf("https://vidly.pro/", "")) {
-                    val playbackHeaders = if (referer.isBlank()) {
-                        mapOf("User-Agent" to USER_AGENT)
-                    } else {
-                        mapOf(
-                            "User-Agent" to USER_AGENT,
-                            "Referer" to referer
-                        )
-                    }
-                    val verified = try {
-                        if (streamType == "hls" || url.contains(".m3u8")) {
-                            verifiedVariantHeights(url, referer, playbackHeaders) != null
-                        } else {
-                            verifyVideoUrl(url, playbackHeaders)
-                        }
-                    } catch (e: Exception) {
-                        false
-                    }
-                    if (!verified) continue
-                    callback(
-                        serverLink(
-                            url, server, quality, displayLabel, referer,
-                            if (streamType == "hls" || url.contains(".m3u8")) {
-                                ExtractorLinkType.M3U8
-                            } else {
-                                ExtractorLinkType.VIDEO
-                            },
-                            playbackHeaders
-                        )
-                    )
-                    found = true
-                    break
-                }
+                streams += Triple(url, field(obj, "type")?.lowercase() ?: "", obj)
             }
         }
-        return found
+        coroutineScope {
+            streams.take(24).map { (url, streamType, obj) ->
+                async {
+                    val qualityLabel = field(obj, "quality") ?: ""
+                    val label = field(obj, "label") ?: ""
+                    val language = field(obj, "language")
+                    val noReferrer = obj.contains("\"noReferrer\":true") ||
+                        obj.contains("\"noReferrer\": true")
+                    val quality = when {
+                        qualityLabel.equals("4K", ignoreCase = true) -> 2160
+                        else -> qualityLabel.filter { it.isDigit() }.toIntOrNull() ?: 0
+                    }
+                    val displayLabel = when {
+                        quality == 2160 -> "2160p"
+                        quality > 0 -> "${quality}p"
+                        else -> "Auto"
+                    }
+                    var server = "Vidly " + label
+                        .replace(Regex("""\s*·.*$"""), "")
+                        .replace(Regex("""\s+4K$"""), "")
+                        .trim()
+                        .ifBlank { "Vidly" }
+                    if (!language.isNullOrBlank() && !server.contains(language, ignoreCase = true)) {
+                        server = "$server $language"
+                    }
+                    val referers = if (noReferrer) listOf("") else listOf("https://vidly.pro/", "")
+                    for (referer in referers) {
+                        val playbackHeaders = if (referer.isBlank()) {
+                            mapOf("User-Agent" to USER_AGENT)
+                        } else {
+                            mapOf("User-Agent" to USER_AGENT, "Referer" to referer)
+                        }
+                        val verified = try {
+                            withTimeoutOrNull(8_000L) {
+                                if (streamType == "hls" || url.contains(".m3u8")) {
+                                    verifiedVariantHeights(url, referer, playbackHeaders) != null
+                                } else {
+                                    verifyVideoUrl(url, playbackHeaders)
+                                }
+                            } ?: false
+                        } catch (e: Exception) {
+                            false
+                        }
+                        if (!verified) continue
+                        callback(
+                            serverLink(
+                                url, server, quality, displayLabel, referer,
+                                if (streamType == "hls" || url.contains(".m3u8")) {
+                                    ExtractorLinkType.M3U8
+                                } else {
+                                    ExtractorLinkType.VIDEO
+                                },
+                                playbackHeaders
+                            )
+                        )
+                        foundRef.set(true)
+                        break
+                    }
+                }
+            }.forEach { it.await() }
+        }
+        return foundRef.get()
     }
 
     private var cachedVidlyKey: String? = null
@@ -1684,7 +1696,7 @@ class SonyLIVProvider : MainAPI() {
         val variants = parseVariants(master, masterUrl)
         if (variants.isEmpty()) return null
         if (variants.none { it.second.contains(".m3u8") }) {
-            return if (firstSegmentPlayable(variants.first().second, 0, referer, requestHeaders)) emptyList() else null
+            return if (variants.take(3).any { firstSegmentPlayable(it.second, 0, referer, requestHeaders) }) emptyList() else null
         }
         val heights = variants.mapNotNull { it.first }.distinct()
         val sorted = variants.sortedByDescending { it.first ?: 0 }
