@@ -1,0 +1,9 @@
+{
+  "name": "Zayn Play Film Adult Repository v2",
+  "description": "FilmAdultProvider stable repository",
+  "manifestVersion": 1,
+  "pluginLists": [
+    "https://raw.githubusercontent.com/TheSMandal/blast/builds/plugins.json",
+    "https://cdn.jsdelivr.net/gh/TheSMandal/blast@builds/plugins.json"
+  ]
+}
